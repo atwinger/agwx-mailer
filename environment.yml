@@ -1,0 +1,14 @@
+name: agwx
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - cfgrib
+  - eccodes
+  - xarray
+  - cartopy
+  - matplotlib
+  - shapely
+  - pyyaml
+  - pandas
+  - herbie-data

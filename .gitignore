@@ -1,0 +1,7 @@
+config.yaml
+setup_files.py
+upload_secrets.py
+logs/
+__pycache__/
+*.pyc
+.DS_Store

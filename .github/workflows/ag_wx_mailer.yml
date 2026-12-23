@@ -1,0 +1,149 @@
+name: Ag Weather Run-over-Run Mailer
+
+on:
+  schedule:
+    - cron: "20 4 * * *"
+    - cron: "20 16 * * *"
+    - cron: "15 5 * * *"
+    - cron: "15 17 * * *"
+    - cron: "15 6 * * *"
+    - cron: "15 18 * * *"
+    - cron: "40 6 * * *"
+    - cron: "40 18 * * *"
+
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Weather model stream"
+        required: true
+        default: "gfs"
+        type: choice
+        options:
+          - gfs
+          - gefs
+          - ecmwf
+          - ecmwf_ens
+      cycle:
+        description: "Model initialization cycle (UTC)"
+        required: true
+        default: "12"
+        type: choice
+        options:
+          - "00"
+          - "12"
+      date:
+        description: "Optional YYYY-MM-DD (leave blank for current UTC date)"
+        required: false
+        default: ""
+
+jobs:
+  send-weather-maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine model and cycle from cron trigger or manual input
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "model=${{ inputs.model }}" >> "$GITHUB_OUTPUT"
+            echo "cycle=${{ inputs.cycle }}" >> "$GITHUB_OUTPUT"
+            echo "date=${{ inputs.date }}" >> "$GITHUB_OUTPUT"
+          else
+            case "${{ github.event.schedule }}" in
+              "20 4 * * *")  MODEL="gfs";       CYCLE="00" ;;
+              "20 16 * * *") MODEL="gfs";       CYCLE="12" ;;
+              "15 5 * * *")  MODEL="gefs";      CYCLE="00" ;;
+              "15 17 * * *") MODEL="gefs";      CYCLE="12" ;;
+              "15 6 * * *")  MODEL="ecmwf";     CYCLE="00" ;;
+              "15 18 * * *") MODEL="ecmwf";     CYCLE="12" ;;
+              "40 6 * * *")  MODEL="ecmwf_ens"; CYCLE="00" ;;
+              "40 18 * * *") MODEL="ecmwf_ens"; CYCLE="12" ;;
+              *) echo "Unknown schedule: ${{ github.event.schedule }}"; exit 1 ;;
+            esac
+            echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
+            echo "cycle=${CYCLE}" >> "$GITHUB_OUTPUT"
+            echo "date=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Cartopy Natural Earth shapefiles
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/cartopy
+          key: cartopy-natural-earth-10m-v1
+
+      - name: Set up Miniforge / Conda environment with caching
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-variant: Miniforge3
+          miniforge-version: latest
+          activate-environment: agwx
+          environment-file: environment.yml
+          use-only-tar-bz2: false
+          auto-activate-base: false
+          cache-environment: true
+          cache-environment-key: "agwx-linux-${{ hashFiles('environment.yml') }}"
+
+      - name: Build ephemeral config.yaml from GitHub Secrets
+        shell: bash -el {0}
+        env:
+          SMTP_HOST: ${{ secrets.AGWX_SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.AGWX_SMTP_PORT }}
+          SMTP_USER: ${{ secrets.AGWX_SMTP_USER }}
+          SMTP_PASS: ${{ secrets.AGWX_SMTP_PASS }}
+          SMTP_SENDER: ${{ secrets.AGWX_SMTP_SENDER }}
+          DIST_LIST: ${{ secrets.AGWX_DISTRIBUTION_LIST }}
+        run: |
+          python - << 'PY'
+          import os, yaml
+
+          raw_list = os.environ["DIST_LIST"]
+          recipients = [
+              addr.strip()
+              for line in raw_list.splitlines()
+              for addr in line.split(",")
+              if addr.strip()
+          ]
+          if not recipients:
+              raise SystemExit("AGWX_DISTRIBUTION_LIST secret is empty")
+
+          cfg = {
+              "smtp": {
+                  "host": os.environ.get("SMTP_HOST") or "smtp.gmail.com",
+                  "port": int(os.environ.get("SMTP_PORT") or "587"),
+                  "username": os.environ["SMTP_USER"].strip(),
+                  "password": os.environ["SMTP_PASS"].strip(),
+                  "sender": os.environ.get("SMTP_SENDER") or f"Ag Weather Desk <{os.environ['SMTP_USER'].strip()}>",
+              },
+              "distribution_list": recipients,
+              "settings": {
+                  "poll_interval_seconds": 60,
+                  "max_wait_minutes": 135,
+                  "precip_units": "in",
+                  "temp_units": "F",
+                  "det_precip_vmax": 2.0,
+                  "ens_precip_vmax": 1.25,
+                  "det_temp_vmax": 10.0,
+                  "ens_temp_vmax": 6.0,
+              },
+          }
+          with open("config.yaml", "w") as f:
+              yaml.safe_dump(cfg, f)
+          print(f"Generated config.yaml for {len(recipients)} recipient(s).")
+          PY
+
+      - name: Run weather batch watcher and emailer
+        shell: bash -el {0}
+        run: |
+          EXTRA_DATE=""
+          if [ -n "${{ steps.resolve.outputs.date }}" ]; then
+            EXTRA_DATE="--date ${{ steps.resolve.outputs.date }}"
+          fi
+          python ag_wx_mailer.py \
+            --model "${{ steps.resolve.outputs.model }}" \
+            --cycle "${{ steps.resolve.outputs.cycle }}" \
+            ${EXTRA_DATE} \
+            --config config.yaml
