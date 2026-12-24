@@ -29,7 +29,12 @@ import cartopy.io.shapereader as shpreader
 from herbie import Herbie
 
 # ---------------------------------------------------------------------------
-# Thread Lock, Scratch Cache, Metadata & Production Weights
+# Quick Seasonal Toggle (Flip to True in spring for U.S. planting/growing season)
+# ---------------------------------------------------------------------------
+ENABLE_US_REGION = False
+
+# ---------------------------------------------------------------------------
+# Thread Lock, Scratch Cache, Metadata & Soybean Production Weights
 # ---------------------------------------------------------------------------
 _CFGRIB_LOCK = threading.Lock()
 HERBIE_SCRATCH = os.path.join(tempfile.gettempdir(), "agwx_herbie_cache")
@@ -42,29 +47,45 @@ MODEL_META = {
     "ecmwf_ens": {"label": "ECMWF ENS 51-Member Mean (0.25°)", "is_ens": True},
 }
 
+# South America weights represent combined BR+AR soybean production shares
+# (~78% Brazil / ~22% Argentina baseline, covering ~85% of BR and ~94% of AR output)
 REGIONS = {
     "US_Corn_Soy": {
-        "title": "U.S. Corn & Soybean Belt",
+        "title": "U.S. Soybean Belt",
         "extent": [-104.0, -80.0, 33.0, 49.0],
         "rollup_label": "U.S. 5-State Core",
+        "country_rollups": [],
         "jurisdictions": [
-            {"code": "IA", "name": "Iowa", "iso_a2": "US", "corn": 0.278, "soy": 0.255},
-            {"code": "IL", "name": "Illinois", "iso_a2": "US", "corn": 0.250, "soy": 0.286},
-            {"code": "NE", "name": "Nebraska", "iso_a2": "US", "corn": 0.194, "soy": 0.143},
-            {"code": "MN", "name": "Minnesota", "iso_a2": "US", "corn": 0.157, "soy": 0.163},
-            {"code": "IN", "name": "Indiana", "iso_a2": "US", "corn": 0.121, "soy": 0.153},
+            {"code": "IL", "name": "Illinois", "iso_a2": "US", "soy": 0.286},
+            {"code": "IA", "name": "Iowa", "iso_a2": "US", "soy": 0.255},
+            {"code": "MN", "name": "Minnesota", "iso_a2": "US", "soy": 0.163},
+            {"code": "IN", "name": "Indiana", "iso_a2": "US", "soy": 0.153},
+            {"code": "NE", "name": "Nebraska", "iso_a2": "US", "soy": 0.143},
         ],
     },
     "SA_Corn_Soy": {
-        "title": "South America Corn & Soybean Belt (BR / AR / PY)",
-        "extent": [-68.0, -42.0, -39.0, -8.0],
-        "rollup_label": "SA 5-State/Prov Core",
+        "title": "South America Soybean Belt (Brazil & Argentina — >85% National Coverage)",
+        "extent": [-68.0, -41.0, -39.5, -8.0],
+        "rollup_label": "SA 12-State/Prov Combined",
+        "country_rollups": [
+            ("BR", "Brazil 7-State (~85% of BR Soy)"),
+            ("AR", "Argentina 5-Prov (~94% of AR Soy)"),
+        ],
         "jurisdictions": [
-            {"code": "MT (BR)", "name": "Mato Grosso", "iso_a2": "BR", "corn": 0.370, "soy": 0.380},
-            {"code": "PR (BR)", "name": "Parana", "iso_a2": "BR", "corn": 0.140, "soy": 0.180},
-            {"code": "RS (BR)", "name": "Rio Grande do Sul", "iso_a2": "BR", "corn": 0.050, "soy": 0.170},
-            {"code": "CBA (AR)", "name": "Cordoba", "iso_a2": "AR", "corn": 0.250, "soy": 0.130},
-            {"code": "BA (AR)", "name": "Buenos Aires", "iso_a2": "AR", "corn": 0.190, "soy": 0.140},
+            # Brazil top 7 soybean states (~85% of CONAB national output)
+            {"code": "MT (BR)", "name": "Mato Grosso", "iso_a2": "BR", "soy": 0.256},
+            {"code": "PR (BR)", "name": "Parana", "iso_a2": "BR", "soy": 0.128},
+            {"code": "RS (BR)", "name": "Rio Grande do Sul", "iso_a2": "BR", "soy": 0.119},
+            {"code": "GO (BR)", "name": "Goias", "iso_a2": "BR", "soy": 0.101},
+            {"code": "MS (BR)", "name": "Mato Grosso do Sul", "iso_a2": "BR", "soy": 0.082},
+            {"code": "MG (BR)", "name": "Minas Gerais", "iso_a2": "BR", "soy": 0.046},
+            {"code": "BA (BR)", "name": "Bahia", "iso_a2": "BR", "soy": 0.046},
+            # Argentina top 5 soybean provinces (~94% of national output)
+            {"code": "BA (AR)", "name": "Buenos Aires", "iso_a2": "AR", "soy": 0.073},
+            {"code": "CBA (AR)", "name": "Cordoba", "iso_a2": "AR", "soy": 0.066},
+            {"code": "SF (AR)", "name": "Santa Fe", "iso_a2": "AR", "soy": 0.056},
+            {"code": "SDE (AR)", "name": "Santiago del Estero", "iso_a2": "AR", "soy": 0.016},
+            {"code": "ER (AR)", "name": "Entre Rios", "iso_a2": "AR", "soy": 0.011},
         ],
     },
 }
@@ -82,6 +103,15 @@ CMAP_TEMP = LinearSegmentedColormap.from_list(
 
 _ADMIN1_GEOMS: dict[tuple[str, str], object] = {}
 _GRID_MASK_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def get_active_region_keys(cfg: dict) -> list[str]:
+    us_on = cfg.get("settings", {}).get("enable_us_region", ENABLE_US_REGION)
+    keys = []
+    if us_on:
+        keys.append("US_Corn_Soy")
+    keys.append("SA_Corn_Soy")
+    return keys
 
 
 # ---------------------------------------------------------------------------
@@ -107,12 +137,37 @@ def load_admin1_geometries() -> dict[tuple[str, str], object]:
         iso = (rec.attributes.get("iso_a2") or "").strip().upper()
         if iso not in ("US", "BR", "AR"):
             continue
+        iso_sub = (rec.attributes.get("iso_3166_2") or "").strip().upper()
+        # AR-C is Ciudad Autonoma de Buenos Aires; AR-B is Buenos Aires Province
+        if iso_sub == "AR-C":
+            continue
+        geom = rec.geometry
+        for field in ("name", "name_en", "gn_name"):
+            raw = rec.attributes.get(field)
+            if raw:
+                key = (iso, _strip_accents(str(raw)))
+                # If two records ever share a normalized name, keep the larger province polygon
+                if key not in _ADMIN1_GEOMS or geom.area > _ADMIN1_GEOMS[key].area:
+                    _ADMIN1_GEOMS[key] = geom
+    return _ADMIN1_GEOMS
+
+    shp_path = shpreader.natural_earth(
+        resolution="10m", category="cultural", name="admin_1_states_provinces"
+    )
+    reader = shpreader.Reader(shp_path)
+    for rec in reader.records():
+        iso = (rec.attributes.get("iso_a2") or "").strip().upper()
+        if iso not in ("US", "BR", "AR"):
+            continue
         type_en = _strip_accents(str(rec.attributes.get("type_en") or ""))
         for field in ("name", "name_en", "gn_name"):
             raw = rec.attributes.get(field)
             if raw:
                 key = (iso, _strip_accents(str(raw)))
-                if key == ("AR", "buenos aires") and "city" in type_en:
+                # Skip Autonomous City of Buenos Aires so Province of Buenos Aires is kept
+                if key == ("AR", "buenos aires") and (
+                    "city" in type_en or "autonomous" in type_en or "federal" in type_en
+                ):
                     continue
                 _ADMIN1_GEOMS[key] = rec.geometry
     return _ADMIN1_GEOMS
@@ -169,7 +224,6 @@ def compute_region_table_stats(
     for jur in reg["jurisdictions"]:
         norm_name = _strip_accents(jur["name"])
         ov = norm_overrides.get(norm_name, {})
-        c_w = float(ov.get("corn", jur["corn"]))
         s_w = float(ov.get("soy", jur["soy"]))
         w2d = get_jurisdiction_weights_2d(new_p, jur["iso_a2"], jur["name"])
 
@@ -180,8 +234,8 @@ def compute_region_table_stats(
         rows.append(
             {
                 "code": jur["code"],
+                "iso_a2": jur["iso_a2"],
                 "display_name": jur["name"],
-                "corn_raw": c_w,
                 "soy_raw": s_w,
                 "new_p": _wmean(new_p),
                 "delta_p": _wmean(delta_p),
@@ -190,38 +244,55 @@ def compute_region_table_stats(
             }
         )
 
-    corn_tot = sum(r["corn_raw"] for r in rows) or 1.0
     soy_tot = sum(r["soy_raw"] for r in rows) or 1.0
     for r in rows:
-        r["corn_w"] = r["corn_raw"] / corn_tot
         r["soy_w"] = r["soy_raw"] / soy_tot
 
-    def _rollup(weight_key: str) -> dict:
+    def _subset_rollup(subset_rows: list[dict]) -> dict:
+        sub_tot = sum(r["soy_w"] for r in subset_rows) or 1.0
         return {
-            "new_p": sum(r["new_p"] * r[weight_key] for r in rows),
-            "delta_p": sum(r["delta_p"] * r[weight_key] for r in rows),
-            "new_t": sum(r["new_t"] * r[weight_key] for r in rows),
-            "delta_t": sum(r["delta_t"] * r[weight_key] for r in rows),
+            "share": sub_tot,
+            "new_p": sum(r["new_p"] * (r["soy_w"] / sub_tot) for r in subset_rows),
+            "delta_p": sum(r["delta_p"] * (r["soy_w"] / sub_tot) for r in subset_rows),
+            "new_t": sum(r["new_t"] * (r["soy_w"] / sub_tot) for r in subset_rows),
+            "delta_t": sum(r["delta_t"] * (r["soy_w"] / sub_tot) for r in subset_rows),
         }
+
+    country_summaries = []
+    for iso_code, c_label in reg.get("country_rollups", []):
+        c_rows = [r for r in rows if r["iso_a2"] == iso_code]
+        if c_rows:
+            country_summaries.append((c_label, _subset_rollup(c_rows)))
 
     return {
         "rollup_label": reg["rollup_label"],
         "rows": rows,
-        "corn_weighted": _rollup("corn_w"),
-        "soy_weighted": _rollup("soy_w"),
+        "country_summaries": country_summaries,
+        "soy_weighted": _subset_rollup(rows),
     }
 
 
 # ---------------------------------------------------------------------------
-# Herbie Factory, Safe GRIB Reader & Batch Poller
+# Herbie Factory, Multi-Mirror 503 Retry Reader & Batch Poller
 # ---------------------------------------------------------------------------
 def make_herbie(
-    run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5", ec_stream: str = "enfo"
+    run_dt: datetime,
+    model: str,
+    fxx: int,
+    gefs_product: str = "atmos.5",
+    ec_stream: str = "enfo",
+    priority: list[str] | None = None,
 ) -> Herbie:
     naive_dt = run_dt.replace(tzinfo=None)
     if model == "gfs":
         return Herbie(
-            naive_dt, model="gfs", product="pgrb2.0p25", fxx=fxx, save_dir=HERBIE_SCRATCH, verbose=False
+            naive_dt,
+            model="gfs",
+            product="pgrb2.0p25",
+            fxx=fxx,
+            save_dir=HERBIE_SCRATCH,
+            priority=priority or ["aws", "nomads", "google"],
+            verbose=False,
         )
     elif model == "gefs":
         return Herbie(
@@ -231,6 +302,7 @@ def make_herbie(
             member="mean",
             fxx=fxx,
             save_dir=HERBIE_SCRATCH,
+            priority=priority or ["aws", "nomads", "google"],
             verbose=False,
         )
     elif model == "ecmwf":
@@ -241,6 +313,7 @@ def make_herbie(
             resolution="0p25",
             fxx=fxx,
             save_dir=HERBIE_SCRATCH,
+            priority=priority or ["google", "aws", "azure"],
             verbose=False,
         )
     elif model == "ecmwf_ens":
@@ -251,6 +324,7 @@ def make_herbie(
             resolution="0p25",
             fxx=fxx,
             save_dir=HERBIE_SCRATCH,
+            priority=priority or ["google", "aws", "azure"],
             verbose=False,
         )
     raise ValueError(f"Unsupported model: {model}")
@@ -265,20 +339,70 @@ def normalize_grid(ds: xr.Dataset) -> xr.Dataset:
 
 
 def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray:
-    """Download GRIB2 byte-range slice and decode under thread lock via cfgrib."""
-    local_file = H.download(search, verbose=False)
-    if local_file is None or not Path(local_file).exists():
-        raise RuntimeError(f"Herbie download returned no file for pattern '{search}' ({H})")
-    with _CFGRIB_LOCK:
-        datasets = cfgrib.open_datasets(str(local_file), backend_kwargs={"indexpath": ""})
-        for d in datasets:
-            if var_name in d:
-                ds = normalize_grid(d)
-                da = ds[var_name].load()
-                d.close()
-                return da
-        avail = [list(d.data_vars) for d in datasets]
-        raise KeyError(f"Variable '{var_name}' not found in {local_file}; found {avail}")
+    """Download GRIB2 slice with 5-attempt exponential backoff + cloud mirror rotation."""
+    ec_rotations = [
+        ["google", "aws", "azure"],
+        ["aws", "azure", "google"],
+        ["azure", "google", "aws"],
+    ]
+    ncep_rotations = [
+        ["aws", "nomads", "google"],
+        ["google", "aws", "nomads"],
+        ["nomads", "aws", "google"],
+    ]
+    last_err = None
+
+    for attempt in range(5):
+        try:
+            if attempt == 0:
+                h_curr = H
+            else:
+                prio = (
+                    ec_rotations[attempt % len(ec_rotations)]
+                    if H.model == "ifs"
+                    else ncep_rotations[attempt % len(ncep_rotations)]
+                )
+                extra = {"resolution": "0p25"} if H.model == "ifs" else {}
+                if getattr(H, "member", None):
+                    extra["member"] = H.member
+                h_curr = Herbie(
+                    H.date,
+                    model=H.model,
+                    product=H.product,
+                    fxx=H.fxx,
+                    save_dir=HERBIE_SCRATCH,
+                    priority=prio,
+                    verbose=False,
+                    **extra,
+                )
+
+            local_file = h_curr.download(search, verbose=False)
+            if local_file is None or not Path(local_file).exists():
+                raise RuntimeError(f"Herbie download returned no file for '{search}' ({h_curr})")
+
+            with _CFGRIB_LOCK:
+                datasets = cfgrib.open_datasets(str(local_file), backend_kwargs={"indexpath": ""})
+                for d in datasets:
+                    if var_name in d:
+                        ds = normalize_grid(d)
+                        da = ds[var_name].load()
+                        d.close()
+                        return da
+                avail = [list(d.data_vars) for d in datasets]
+                raise KeyError(f"Variable '{var_name}' not found in {local_file}; found {avail}")
+
+        except Exception as exc:
+            last_err = exc
+            wait_s = min(8 * (2 ** attempt), 60)
+            print(
+                f"    [Retry {attempt + 1}/5] {H.model}:{H.product} f{H.fxx:03d} "
+                f"({exc.__class__.__name__}: {exc}) — retrying in {wait_s}s..."
+            )
+            time.sleep(wait_s)
+
+    raise RuntimeError(
+        f"Failed after 5 retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
+    ) from last_err
 
 
 def step_is_ready(run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5") -> bool:
@@ -303,12 +427,12 @@ def wait_for_batch(
     deadline = time.time() + max_wait_min * 60
     gate_step = max(steps)
     tag = MODEL_META[model]["label"]
-    print(f"[{tag}] Waiting for f{gate_step:03d} ({run_dt:%Y-%m-%d %Hz})...")
+    print(f"[{tag}] Polling for f{gate_step:03d} ({run_dt:%Y-%m-%d %Hz})...", flush=True)
 
     while time.time() < deadline:
         if step_is_ready(run_dt, model, gate_step, gefs_product=gefs_product):
             if all(step_is_ready(run_dt, model, s, gefs_product=gefs_product) for s in steps):
-                print(f"[{tag}] Batch complete through f{gate_step:03d}!")
+                print(f"[{tag}] Batch ready through f{gate_step:03d} — generating maps now!", flush=True)
                 return
         time.sleep(poll_sec)
     raise TimeoutError(f"Timed out waiting for {tag} f{gate_step:03d}")
@@ -362,7 +486,7 @@ def get_window_precip_mm(
         return tp_end - tp_start
 
     steps = list(range(start_hr + 6, end_hr + 1, 6))
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         arrays = list(
             pool.map(lambda h: fetch_ncep_6h_precip(run_dt, model, h, gefs_product), steps)
         )
@@ -393,7 +517,7 @@ def fetch_single_t2m_k(
 def get_window_mean_t2m_k(
     run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
 ) -> xr.DataArray:
-    workers = 4 if model == "ecmwf_ens" else 6
+    workers = 3 if model == "ecmwf_ens" else 4
     steps = list(range(start_hr + 6, end_hr + 1, 6))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         arrays = list(pool.map(lambda h: fetch_single_t2m_k(run_dt, model, h, gefs_product), steps))
@@ -401,7 +525,7 @@ def get_window_mean_t2m_k(
 
 
 # ---------------------------------------------------------------------------
-# Map Rendering & HTML Summary Table Formatting
+# Map Rendering & Soybean-Only HTML Summary Table
 # ---------------------------------------------------------------------------
 def render_delta_map(
     delta: xr.DataArray,
@@ -416,7 +540,6 @@ def render_delta_map(
     lon_w, lon_e, lat_s, lat_n = reg["extent"]
     sub = delta.sel(longitude=slice(lon_w, lon_e), latitude=slice(lat_s, lat_n))
 
-    # Match figure proportions to US (wide) vs South America (taller) so headers stay wide
     figsize = (10.0, 7.2) if region_key == "US_Corn_Soy" else (9.2, 9.2)
     fig = plt.figure(figsize=figsize, dpi=160)
     ax = plt.axes(projection=ccrs.PlateCarree())
@@ -451,7 +574,6 @@ def render_delta_map(
     cbar.set_label(cbar_label, fontsize=9.5, fontweight="bold")
     cbar.ax.tick_params(labelsize=9)
 
-    # Stacked two-line header positioned cleanly above the top map border
     ax.text(
         0.0,
         1.065,
@@ -523,7 +645,6 @@ def build_region_table_html(stats: dict, p_unit: str, t_unit: str) -> str:
         "<table style='border-collapse:collapse;width:100%;font-family:Arial,sans-serif;margin:4px 0 14px;'>",
         "<thead><tr>",
         f"<th style='{th_style}text-align:left;'>State / Province</th>",
-        f"<th style='{th_style}'>Corn Wt</th>",
         f"<th style='{th_style}'>Soy Wt</th>",
         f"<th style='{th_style}'>Forecast Precip ({p_unit})</th>",
         f"<th style='{th_style}'>Precip &Delta; ({p_unit})</th>",
@@ -538,8 +659,7 @@ def build_region_table_html(stats: dict, p_unit: str, t_unit: str) -> str:
         parts.append(
             "<tr>"
             f"<td style='{td_base}text-align:left;font-weight:600;'>{r['display_name']} ({r['code']})</td>"
-            f"<td style='{td_base}color:#666;'>{r['corn_w']*100:.0f}%</td>"
-            f"<td style='{td_base}color:#666;'>{r['soy_w']*100:.0f}%</td>"
+            f"<td style='{td_base}color:#666;'>{r['soy_w']*100:.1f}%</td>"
             f"<td style='{td_base}'>{r['new_p']:{p_fmt}}</td>"
             f"<td style='{td_base}{p_sty}'>{r['delta_p']:+{p_fmt}}</td>"
             f"<td style='{td_base}'>{r['new_t']:.1f}</td>"
@@ -547,22 +667,38 @@ def build_region_table_html(stats: dict, p_unit: str, t_unit: str) -> str:
             "</tr>"
         )
 
-    for label_suffix, key in [("Corn-Weighted Avg", "corn_weighted"), ("Soybean-Weighted Avg", "soy_weighted")]:
-        agg = stats[key]
-        p_sty = _precip_cell_style(agg["delta_p"], p_unit)
-        t_sty = _temp_cell_style(agg["delta_t"], t_unit)
-        row_bg = "background:#f4f6f8;font-weight:bold;border-top:2px solid #90a4ae;"
+    # Optional sub-regional country rollups (Brazil 7-State & Argentina 5-Province)
+    for c_idx, (c_label, c_agg) in enumerate(stats.get("country_summaries", [])):
+        p_sty = _precip_cell_style(c_agg["delta_p"], p_unit)
+        t_sty = _temp_cell_style(c_agg["delta_t"], t_unit)
+        top_bdr = "border-top:2px solid #90a4ae;" if c_idx == 0 else ""
+        sub_bg = f"background:#f8fafc;font-weight:600;{top_bdr}"
         parts.append(
-            f"<tr style='{row_bg}'>"
-            f"<td style='{td_base}{row_bg}text-align:left;'>{stats['rollup_label']} — {label_suffix}</td>"
-            f"<td style='{td_base}{row_bg}color:#555;'>{'100%' if key == 'corn_weighted' else '—'}</td>"
-            f"<td style='{td_base}{row_bg}color:#555;'>{'100%' if key == 'soy_weighted' else '—'}</td>"
-            f"<td style='{td_base}{row_bg}'>{agg['new_p']:{p_fmt}}</td>"
-            f"<td style='{td_base}border-top:2px solid #90a4ae;{p_sty}'>{agg['delta_p']:+{p_fmt}}</td>"
-            f"<td style='{td_base}{row_bg}'>{agg['new_t']:.1f}</td>"
-            f"<td style='{td_base}border-top:2px solid #90a4ae;{t_sty}'>{agg['delta_t']:+.1f}</td>"
+            f"<tr style='{sub_bg}'>"
+            f"<td style='{td_base}{sub_bg}text-align:left;'>{c_label} — Soy-Weighted Avg</td>"
+            f"<td style='{td_base}{sub_bg}color:#555;'>{c_agg['share']*100:.1f}%</td>"
+            f"<td style='{td_base}{sub_bg}'>{c_agg['new_p']:{p_fmt}}</td>"
+            f"<td style='{td_base}{top_bdr}{p_sty}'>{c_agg['delta_p']:+{p_fmt}}</td>"
+            f"<td style='{td_base}{sub_bg}'>{c_agg['new_t']:.1f}</td>"
+            f"<td style='{td_base}{top_bdr}{t_sty}'>{c_agg['delta_t']:+.1f}</td>"
             "</tr>"
         )
+
+    # Combined regional soybean-weighted rollup
+    agg = stats["soy_weighted"]
+    p_sty = _precip_cell_style(agg["delta_p"], p_unit)
+    t_sty = _temp_cell_style(agg["delta_t"], t_unit)
+    row_bg = "background:#eef2f6;font-weight:bold;border-top:2px solid #607d8b;"
+    parts.append(
+        f"<tr style='{row_bg}'>"
+        f"<td style='{td_base}{row_bg}text-align:left;'>{stats['rollup_label']} — Soy-Weighted Avg</td>"
+        f"<td style='{td_base}{row_bg}color:#333;'>100.0%</td>"
+        f"<td style='{td_base}{row_bg}'>{agg['new_p']:{p_fmt}}</td>"
+        f"<td style='{td_base}border-top:2px solid #607d8b;{p_sty}'>{agg['delta_p']:+{p_fmt}}</td>"
+        f"<td style='{td_base}{row_bg}'>{agg['new_t']:.1f}</td>"
+        f"<td style='{td_base}border-top:2px solid #607d8b;{t_sty}'>{agg['delta_t']:+.1f}</td>"
+        "</tr>"
+    )
 
     parts.append("</tbody></table>")
     return "".join(parts)
@@ -574,6 +710,7 @@ def send_batch_email(
     model_label: str,
     batch_label: str,
     valid_str: str,
+    active_regions: list[str],
     images: dict[str, bytes],
     table_html_by_region: dict[str, str],
 ) -> None:
@@ -595,7 +732,8 @@ def send_batch_email(
         "<table style='border-collapse:collapse;width:100%;max-width:1100px;'>",
     ]
 
-    for reg_key, reg_meta in REGIONS.items():
+    for reg_key in active_regions:
+        reg_meta = REGIONS[reg_key]
         p_cid, t_cid = f"{reg_key}_precip", f"{reg_key}_temp"
         html_sections.append(
             f"<tr><td colspan='2' style='font-family:Arial,sans-serif;padding:12px 4px 4px;'>"
@@ -611,7 +749,7 @@ def send_batch_email(
         "</table>"
         "<p style='font-family:Arial,sans-serif;font-size:11px;color:#777;'>"
         "Note: State/province values are cosine-latitude area-weighted across all grid nodes inside each "
-        "Admin-1 boundary. Regional Corn &amp; Soybean rollups apply normalized 5-jurisdiction production shares.</p>"
+        "Admin-1 boundary. Rollups reflect normalized soybean production weights across covered states/provinces.</p>"
     )
     msg.attach(MIMEText("".join(html_sections), "html"))
 
@@ -626,11 +764,11 @@ def send_batch_email(
         server.login(smtp_cfg["username"], password)
         server.sendmail(smtp_cfg["sender"], recipients, msg.as_string())
 
-    print(f"Sent '{subject}' to {len(recipients)} recipients.")
+    print(f"Sent '{subject}' to {len(recipients)} recipients.", flush=True)
 
 
 # ---------------------------------------------------------------------------
-# Main Pipeline Runner
+# Main Pipeline Runner (Streams Each 5-Day Batch Immediately Upon Completion)
 # ---------------------------------------------------------------------------
 def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     prev_dt = run_dt - timedelta(hours=12)
@@ -638,6 +776,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     p_unit = st.get("precip_units", "in")
     t_unit = st.get("temp_units", "F")
     is_ens = MODEL_META[model]["is_ens"]
+    active_regions = get_active_region_keys(cfg)
 
     if p_unit == "in":
         p_vmax = st.get("ens_precip_vmax", 1.25) if is_ens else st.get("det_precip_vmax", 2.0)
@@ -661,6 +800,8 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
         ("Days 11-14.5" if is_ec else "Days 11-15", 240, b3_new_end, 252, b3_new_end + 12),
     ]
 
+    scope_tag = "US & SA Soy" if "US_Corn_Soy" in active_regions else "SA Soy"
+
     for label, n_start, n_end, p_start, p_end in batches:
         gefs_prod = "atmos.25" if (model == "gefs" and p_end <= 240) else "atmos.5"
 
@@ -674,7 +815,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
             gefs_product=gefs_prod,
         )
 
-        print(f"  -> Downloading & computing {label} precipitation and 2m temperature deltas...")
+        print(f"  -> Downloading & computing {label} precipitation and 2m temperature deltas...", flush=True)
         new_p_mm = get_window_precip_mm(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
         prev_p_mm = get_window_precip_mm(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
         if p_unit == "in":
@@ -699,17 +840,28 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
 
         grid_note = f" ({'0.25°' if gefs_prod == 'atmos.25' else '0.50°'})" if model == "gefs" else ""
         model_disp = f"{MODEL_META[model]['label']}{grid_note}"
-        run_tag = f"{model_disp} {run_dt:%m/%d %Hz} vs {prev_dt:%m/%d %Hz}"
+        sub_header = f"{model_disp} ({run_dt:%m/%d %Hz} vs {prev_dt:%m/%d %Hz})  |  Valid: {valid_str}"
 
         images = {}
         table_html_by_region = {}
-        sub_header = f"{model_disp} ({run_dt:%m/%d %Hz} vs {prev_dt:%m/%d %Hz})  |  Valid: {valid_str}"
-        for reg_key in REGIONS:
+        for reg_key in active_regions:
             images[f"{reg_key}_precip"] = render_delta_map(
-                delta_p, reg_key, f"{label} Precipitation Change (Run-over-Run)", sub_header, CMAP_PRECIP, p_vmax, p_label
+                delta_p,
+                reg_key,
+                f"{label} Precipitation Change (Run-over-Run)",
+                sub_header,
+                CMAP_PRECIP,
+                p_vmax,
+                p_label,
             )
             images[f"{reg_key}_temp"] = render_delta_map(
-                delta_t, reg_key, f"{label} Mean 2m Temperature Change (Run-over-Run)", sub_header, CMAP_TEMP, t_vmax, t_label
+                delta_t,
+                reg_key,
+                f"{label} Mean 2m Temperature Change (Run-over-Run)",
+                sub_header,
+                CMAP_TEMP,
+                t_vmax,
+                t_label,
             )
             reg_stats = compute_region_table_stats(
                 reg_key, new_p_disp, delta_p, new_t_disp, delta_t, cfg
@@ -717,9 +869,16 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
             table_html_by_region[reg_key] = build_region_table_html(reg_stats, p_unit, t_unit)
 
         short_tag = model.upper().replace("_", "-")
-        subject = f"[{short_tag} {run_dt:%Hz} Δ] {label} Corn & Soy Weather ({run_dt:%b %d})"
+        subject = f"[{short_tag} {run_dt:%Hz} Δ] {label} {scope_tag} Weather ({run_dt:%b %d})"
         send_batch_email(
-            cfg, subject, model_disp, label, valid_str, images, table_html_by_region
+            cfg,
+            subject,
+            model_disp,
+            label,
+            valid_str,
+            active_regions,
+            images,
+            table_html_by_region,
         )
         shutil.rmtree(HERBIE_SCRATCH, ignore_errors=True)
         os.makedirs(HERBIE_SCRATCH, exist_ok=True)
