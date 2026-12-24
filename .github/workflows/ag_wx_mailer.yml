@@ -2,14 +2,18 @@ name: Ag Weather Run-over-Run Mailer
 
 on:
   schedule:
+    # 1. GFS Deterministic (launches at T+3h35m UTC so f120 sends as soon as it lands ~T+3h50m)
+    - cron: "35 3 * * *"
+    - cron: "35 15 * * *"
+    # 2. GEFS 31-Member Mean (launches at T+4h20m UTC ahead of f120 ~T+4h45m)
     - cron: "20 4 * * *"
     - cron: "20 16 * * *"
-    - cron: "15 5 * * *"
-    - cron: "15 17 * * *"
-    - cron: "15 6 * * *"
-    - cron: "15 18 * * *"
-    - cron: "40 6 * * *"
-    - cron: "40 18 * * *"
+    # 3. ECMWF IFS 0.25° Deterministic (launches at T+5h30m UTC ahead of f120 ~T+5h55m)
+    - cron: "30 5 * * *"
+    - cron: "30 17 * * *"
+    # 4. ECMWF ENS 51-Member Mean (launches at T+5h50m UTC ahead of f120 ~T+6h15m)
+    - cron: "50 5 * * *"
+    - cron: "50 17 * * *"
 
   workflow_dispatch:
     inputs:
@@ -39,11 +43,14 @@ on:
 jobs:
   send-weather-maps:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 195
+    defaults:
+      run:
+        shell: bash -el {0}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Determine model and cycle from cron trigger or manual input
         id: resolve
@@ -54,14 +61,14 @@ jobs:
             echo "date=${{ inputs.date }}" >> "$GITHUB_OUTPUT"
           else
             case "${{ github.event.schedule }}" in
-              "20 4 * * *")  MODEL="gfs";       CYCLE="00" ;;
-              "20 16 * * *") MODEL="gfs";       CYCLE="12" ;;
-              "15 5 * * *")  MODEL="gefs";      CYCLE="00" ;;
-              "15 17 * * *") MODEL="gefs";      CYCLE="12" ;;
-              "15 6 * * *")  MODEL="ecmwf";     CYCLE="00" ;;
-              "15 18 * * *") MODEL="ecmwf";     CYCLE="12" ;;
-              "40 6 * * *")  MODEL="ecmwf_ens"; CYCLE="00" ;;
-              "40 18 * * *") MODEL="ecmwf_ens"; CYCLE="12" ;;
+              "35 3 * * *")  MODEL="gfs";       CYCLE="00" ;;
+              "35 15 * * *") MODEL="gfs";       CYCLE="12" ;;
+              "20 4 * * *")  MODEL="gefs";      CYCLE="00" ;;
+              "20 16 * * *") MODEL="gefs";      CYCLE="12" ;;
+              "30 5 * * *")  MODEL="ecmwf";     CYCLE="00" ;;
+              "30 17 * * *") MODEL="ecmwf";     CYCLE="12" ;;
+              "50 5 * * *")  MODEL="ecmwf_ens"; CYCLE="00" ;;
+              "50 17 * * *") MODEL="ecmwf_ens"; CYCLE="12" ;;
               *) echo "Unknown schedule: ${{ github.event.schedule }}"; exit 1 ;;
             esac
             echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
@@ -70,25 +77,21 @@ jobs:
           fi
 
       - name: Cache Cartopy Natural Earth shapefiles
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.local/share/cartopy
           key: cartopy-natural-earth-10m-v1
 
-      - name: Set up Miniforge / Conda environment with caching
-        uses: conda-incubator/setup-miniconda@v3
+      - name: Set up Micromamba environment
+        uses: mamba-org/setup-micromamba@v3
         with:
-          miniforge-variant: Miniforge3
-          miniforge-version: latest
-          activate-environment: agwx
           environment-file: environment.yml
-          use-only-tar-bz2: false
-          auto-activate-base: false
+          environment-name: agwx
+          init-shell: bash
           cache-environment: true
           cache-environment-key: "agwx-linux-${{ hashFiles('environment.yml') }}"
 
       - name: Build ephemeral config.yaml from GitHub Secrets
-        shell: bash -el {0}
         env:
           SMTP_HOST: ${{ secrets.AGWX_SMTP_HOST }}
           SMTP_PORT: ${{ secrets.AGWX_SMTP_PORT }}
@@ -100,7 +103,7 @@ jobs:
           python - << 'PY'
           import os, yaml
 
-          raw_list = os.environ["DIST_LIST"]
+          raw_list = os.environ.get("DIST_LIST", "")
           recipients = [
               addr.strip()
               for line in raw_list.splitlines()
@@ -112,16 +115,16 @@ jobs:
 
           cfg = {
               "smtp": {
-                  "host": os.environ.get("SMTP_HOST") or "smtp.gmail.com",
-                  "port": int(os.environ.get("SMTP_PORT") or "587"),
+                  "host": (os.environ.get("SMTP_HOST") or "smtp.gmail.com").strip(),
+                  "port": int((os.environ.get("SMTP_PORT") or "587").strip()),
                   "username": os.environ["SMTP_USER"].strip(),
                   "password": os.environ["SMTP_PASS"].strip(),
-                  "sender": os.environ.get("SMTP_SENDER") or f"Ag Weather Desk <{os.environ['SMTP_USER'].strip()}>",
+                  "sender": (os.environ.get("SMTP_SENDER") or f"Ag Weather Desk <{os.environ['SMTP_USER'].strip()}>").strip(),
               },
               "distribution_list": recipients,
               "settings": {
-                  "poll_interval_seconds": 60,
-                  "max_wait_minutes": 135,
+                  "poll_interval_seconds": 45,
+                  "max_wait_minutes": 180,
                   "precip_units": "in",
                   "temp_units": "F",
                   "det_precip_vmax": 2.0,
@@ -136,7 +139,6 @@ jobs:
           PY
 
       - name: Run weather batch watcher and emailer
-        shell: bash -el {0}
         run: |
           EXTRA_DATE=""
           if [ -n "${{ steps.resolve.outputs.date }}" ]; then
