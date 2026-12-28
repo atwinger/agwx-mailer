@@ -1,4 +1,5 @@
 import os
+import random
 import shutil
 import tempfile
 import threading
@@ -36,16 +37,16 @@ ENABLE_US_REGION = False
 ENABLE_ABSOLUTE_MAPS = True
 ENABLE_ANOMALY_MAPS = True
 
-# Public Google Cloud ERA5 30-year (1990-2019) 6-hourly 0.25-deg climatology
 WB2_ERA5_CLIMO_URI = (
     "gs://weatherbench2/datasets/era5-hourly-climatology/1990-2019_6h_1440x721.zarr"
 )
 
 # ---------------------------------------------------------------------------
-# Thread Lock, Scratch Caches, Metadata & Soybean Production Weights
+# Thread Lock, Sticky Mirror State, Scratch Caches & Soybean Weights
 # ---------------------------------------------------------------------------
 _CFGRIB_LOCK = threading.Lock()
 _PREFERRED_IFS_MIRROR: list[str] = ["azure", "ecmwf", "google", "aws"]
+
 HERBIE_SCRATCH = os.path.join(tempfile.gettempdir(), "agwx_herbie_cache")
 os.makedirs(HERBIE_SCRATCH, exist_ok=True)
 
@@ -76,14 +77,14 @@ REGIONS = {
         ],
     },
     "SA_Corn_Soy": {
-        "title": "South America Soybean Belt (Brazil & Argentina — >85% National Coverage)",
+        "title": "South America Soybean Belt (Brazil & Argentina — Major Producing States)",
         "extent": [-68.0, -41.0, -39.5, -8.0],
         "temp_abs_range_f": (50.0, 100.0),
         "temp_abs_range_c": (10.0, 38.0),
         "rollup_label": "SA 12-State/Prov Combined",
         "country_rollups": [
-            ("BR", "Brazil 7-State (~85% of BR Soy)"),
-            ("AR", "Argentina 5-Prov (~94% of AR Soy)"),
+            ("BR", "Brazil 7-State Core"),
+            ("AR", "Argentina 5-Province Core"),
         ],
         "jurisdictions": [
             {"code": "MT (BR)", "name": "Mato Grosso", "iso_a2": "BR", "soy": 0.256},
@@ -102,7 +103,6 @@ REGIONS = {
     },
 }
 
-# Diverging colormaps (Run-over-Run & Anomaly)
 CMAP_PRECIP_DIV = LinearSegmentedColormap.from_list(
     "precip_div",
     ["#7f0000", "#d73027", "#fdae61", "#ffffff", "#a6d96a", "#1a9850", "#00441b"],
@@ -113,8 +113,6 @@ CMAP_TEMP_DIV = LinearSegmentedColormap.from_list(
     ["#053061", "#2166ac", "#67a9cf", "#ffffff", "#ef8a62", "#b2182b", "#67001f"],
     N=256,
 )
-
-# Sequential colormaps (Absolute Forecast)
 CMAP_PRECIP_ABS = LinearSegmentedColormap.from_list(
     "precip_abs",
     ["#ffffff", "#edf8e9", "#a1d99b", "#31a354", "#1d91c0", "#225ea8", "#54278f"],
@@ -139,6 +137,14 @@ def get_active_region_keys(cfg: dict) -> list[str]:
         keys.append("US_Corn_Soy")
     keys.append("SA_Corn_Soy")
     return keys
+
+
+def normalize_grid(ds: xr.Dataset) -> xr.Dataset:
+    if isinstance(ds, list):
+        ds = ds[0]
+    if float(ds.longitude.max()) > 180.0:
+        ds = ds.assign_coords(longitude=(((ds.longitude + 180.0) % 360.0) - 180.0))
+    return ds.sortby(["latitude", "longitude"])
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +219,7 @@ def get_jurisdiction_weights_2d(da: xr.DataArray, iso_a2: str, name: str) -> np.
 
 
 # ---------------------------------------------------------------------------
-# ERA5 30-Year (1990-2019) 6-Hourly Climatology Loader & Cache
+# ERA5 30-Year (1990-2019) Per-DOY Climatology Loader & Pre-Warmer
 # ---------------------------------------------------------------------------
 def _open_remote_wb2_climo() -> xr.Dataset:
     global _REMOTE_CLIMO_DS
@@ -224,6 +230,68 @@ def _open_remote_wb2_climo() -> xr.Dataset:
     return _REMOTE_CLIMO_DS
 
 
+def _warm_window_climo_cache(
+    active_regions: list[str], run_dt: datetime, start_hr: int, end_hr: int
+) -> None:
+    steps = list(range(start_hr + 6, end_hr + 1, 6))
+    valid_dts = [run_dt + timedelta(hours=fxx) for fxx in steps]
+
+    for reg_key in active_regions:
+        annual_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
+        if annual_nc.exists():
+            if reg_key not in _REGION_CLIMO_MEM:
+                _REGION_CLIMO_MEM[reg_key] = xr.open_dataset(annual_nc).load()
+            continue
+
+        needed_doys = sorted({min(v.timetuple().tm_yday, 366) for v in valid_dts})
+        missing_doys = [
+            doy
+            for doy in needed_doys
+            if not (CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc").exists()
+        ]
+        if not missing_doys:
+            continue
+
+        lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
+        lon_w_360 = (lon_w - 1.0) % 360.0
+        lon_e_360 = (lon_e + 1.0) % 360.0
+        lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
+
+        print(
+            f"  [Climo] Streaming {len(missing_doys)} ERA5 DOY slices for {reg_key}...",
+            flush=True,
+        )
+        ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
+        max_doy = int(ds_rem.dayofyear.max())
+        clipped_doys = sorted({min(d, max_doy) for d in missing_doys})
+        lat_vals = ds_rem.latitude.values
+        lat_slice = (
+            slice(lat_pad_n, lat_pad_s)
+            if lat_vals[0] > lat_vals[-1]
+            else slice(lat_pad_s, lat_pad_n)
+        )
+        sub = ds_rem.sel(
+            dayofyear=clipped_doys,
+            latitude=lat_slice,
+            longitude=slice(lon_w_360, lon_e_360),
+        ).load()
+        sub = normalize_grid(sub)
+        for doy in clipped_doys:
+            s_doy = sub.sel(dayofyear=doy, drop=True)
+            ds_one = xr.Dataset(
+                {
+                    "tp_6hr_mm": (
+                        s_doy["total_precipitation_6hr"].clip(min=0.0) * 1000.0
+                    ).astype("float32"),
+                    "t2m_k": s_doy["2m_temperature"].astype("float32"),
+                }
+            )
+            doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
+            tmp_nc = doy_nc.with_suffix(".tmp.nc")
+            ds_one.to_netcdf(tmp_nc)
+            tmp_nc.replace(doy_nc)
+
+
 def compute_window_climatology_for_region(
     reg_key: str,
     run_dt: datetime,
@@ -231,77 +299,32 @@ def compute_window_climatology_for_region(
     end_hr: int,
     target_grid_sub: xr.DataArray,
 ) -> tuple[xr.DataArray, xr.DataArray]:
-    """
-    Fetch only the ~5-6 dayofyear slices needed for (start_hr, end_hr] from
-    ERA5 1990-2019 6-hourly climatology (~3 seconds cold, cached per DOY on disk).
-    """
-    lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
-    lon_w_360 = (lon_w - 1.0) % 360.0
-    lon_e_360 = (lon_e + 1.0) % 360.0
-    lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
-
+    _warm_window_climo_cache([reg_key], run_dt, start_hr, end_hr)
     steps = list(range(start_hr + 6, end_hr + 1, 6))
     valid_dts = [run_dt + timedelta(hours=fxx) for fxx in steps]
 
-    # Check if full regional annual file already exists locally; otherwise cache per-DOY slices
     annual_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
+    p_slices, t_slices = [], []
+
     if annual_nc.exists():
-        if reg_key not in _REGION_CLIMO_MEM:
-            _REGION_CLIMO_MEM[reg_key] = xr.open_dataset(annual_nc).load()
         climo = _REGION_CLIMO_MEM[reg_key]
         max_doy = int(climo.dayofyear.max())
         avail_hours = [int(h) for h in climo.hour.values]
-        p_slices, t_slices = [], []
         for v_dt in valid_dts:
             doy = min(v_dt.timetuple().tm_yday, max_doy)
             hr = min(avail_hours, key=lambda h: abs(h - v_dt.hour))
             p_slices.append(climo["tp_6hr_mm"].sel(dayofyear=doy, hour=hr, drop=True))
             t_slices.append(climo["t2m_k"].sel(dayofyear=doy, hour=hr, drop=True))
     else:
-        ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
-        max_doy = int(ds_rem.dayofyear.max())
-        avail_hours = [int(h) for h in ds_rem.hour.values]
-        needed_doys = sorted({min(v.timetuple().tm_yday, max_doy) for v in valid_dts})
-
-        doy_cache: dict[int, xr.Dataset] = {}
-        missing_doys = []
-        for doy in needed_doys:
-            doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
-            if doy_nc.exists():
-                doy_cache[doy] = xr.open_dataset(doy_nc).load()
-            else:
-                missing_doys.append(doy)
-
-        if missing_doys:
-            print(f"  [Climo] Streaming {len(missing_doys)} ERA5 climatology days for {reg_key}...", flush=True)
-            lat_vals = ds_rem.latitude.values
-            lat_slice = (
-                slice(lat_pad_n, lat_pad_s) if lat_vals[0] > lat_vals[-1] else slice(lat_pad_s, lat_pad_n)
-            )
-            sub = (
-                ds_rem.sel(
-                    dayofyear=missing_doys,
-                    latitude=lat_slice,
-                    longitude=slice(lon_w_360, lon_e_360),
-                )
-                .load()
-            )
-            sub = normalize_grid(sub)
-            for doy in missing_doys:
-                s_doy = sub.sel(dayofyear=doy, drop=True)
-                ds_one = xr.Dataset(
-                    {
-                        "tp_6hr_mm": (s_doy["total_precipitation_6hr"].clip(min=0.0) * 1000.0).astype("float32"),
-                        "t2m_k": s_doy["2m_temperature"].astype("float32"),
-                    }
-                )
-                doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
-                ds_one.to_netcdf(doy_nc)
-                doy_cache[doy] = ds_one
-
-        p_slices, t_slices = [], []
+        needed_doys = sorted({min(v.timetuple().tm_yday, 366) for v in valid_dts})
+        doy_cache = {
+            doy: xr.open_dataset(CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc").load()
+            for doy in needed_doys
+        }
+        sample_ds = next(iter(doy_cache.values()))
+        avail_hours = [int(h) for h in sample_ds.hour.values]
         for v_dt in valid_dts:
-            doy = min(v_dt.timetuple().tm_yday, max_doy)
+            doy = min(v_dt.timetuple().tm_yday, 366)
             hr = min(avail_hours, key=lambda h: abs(h - v_dt.hour))
             p_slices.append(doy_cache[doy]["tp_6hr_mm"].sel(hour=hr, drop=True))
             t_slices.append(doy_cache[doy]["t2m_k"].sel(hour=hr, drop=True))
@@ -397,7 +420,7 @@ def compute_region_table_stats(
 
 
 # ---------------------------------------------------------------------------
-# Herbie Factory, Multi-Mirror 503 Retry Reader & Batch Poller
+# Herbie Factory, Sticky Single-Mirror Retry Reader & Batch Poller
 # ---------------------------------------------------------------------------
 def make_herbie(
     run_dt: datetime,
@@ -441,6 +464,203 @@ def make_herbie(
             verbose=False,
         )
     elif model == "ecmwf_ens":
+        return Herbie(
+            naive_dt,
+            model="ifs",
+            product=ec_stream,
+            resolution="0p25",
+            fxx=fxx,
+            save_dir=HERBIE_SCRATCH,
+            priority=priority or list(_PREFERRED_IFS_MIRROR),
+            verbose=False,
+        )
+    raise ValueError(f"Unsupported model: {model}")
+
+
+def download_and_read_var(
+    H: Herbie, search: str, var_name: str, average_ens: bool = False
+) -> xr.DataArray:
+    """Download GRIB2 slice with sticky single-mirror failover (avoids AWS 503 loops)."""
+    global _PREFERRED_IFS_MIRROR
+
+    ec_candidates = list(_PREFERRED_IFS_MIRROR) + [
+        m for m in ["azure", "ecmwf", "google", "aws"] if m not in _PREFERRED_IFS_MIRROR
+    ]
+    ncep_candidates = ["aws", "google", "nomads"]
+    last_err = None
+
+    for attempt in range(7):
+        try:
+            if attempt == 0:
+                h_curr = H
+            else:
+                if H.model == "ifs":
+                    prio = [ec_candidates[attempt % len(ec_candidates)]]
+                else:
+                    prio = [ncep_candidates[attempt % len(ncep_candidates)]]
+                extra = {"resolution": "0p25"} if H.model == "ifs" else {}
+                if getattr(H, "member", None):
+                    extra["member"] = H.member
+                h_curr = Herbie(
+                    H.date,
+                    model=H.model,
+                    product=H.product,
+                    fxx=H.fxx,
+                    save_dir=HERBIE_SCRATCH,
+                    priority=prio,
+                    verbose=False,
+                    **extra,
+                )
+
+            local_file = h_curr.download(search, verbose=False, overwrite=(attempt > 0))
+            if local_file is None or not Path(local_file).exists():
+                raise RuntimeError(f"Herbie download returned no file for '{search}' ({h_curr})")
+
+            if H.model == "ifs" and getattr(h_curr, "model_src", None):
+                good_src = h_curr.model_src
+                if _PREFERRED_IFS_MIRROR[0] != good_src:
+                    _PREFERRED_IFS_MIRROR = [good_src] + [
+                        m for m in ["azure", "ecmwf", "google", "aws"] if m != good_src
+                    ]
+                    print(f"    [Mirror] Locked onto fast IFS mirror: '{good_src}'", flush=True)
+
+            with _CFGRIB_LOCK:
+                datasets = cfgrib.open_datasets(str(local_file), backend_kwargs={"indexpath": ""})
+                if average_ens:
+                    member_sum = None
+                    member_count = 0
+                    for d in datasets:
+                        if var_name in d:
+                            ds = normalize_grid(d)
+                            da = ds[var_name].load()
+                            if "number" in da.dims:
+                                member_count += int(da.sizes["number"])
+                                part = da.sum(dim="number")
+                            else:
+                                member_count += 1
+                                part = da
+                            member_sum = part if member_sum is None else (member_sum + part)
+                        d.close()
+                    if member_sum is not None and member_count > 0:
+                        return member_sum / float(member_count)
+                else:
+                    for d in datasets:
+                        if var_name in d:
+                            ds = normalize_grid(d)
+                            da = ds[var_name].load()
+                            d.close()
+                            return da
+                        d.close()
+                avail = [list(d.data_vars) for d in datasets]
+                raise KeyError(f"Variable '{var_name}' not found in {local_file}; found {avail}")
+
+        except Exception as exc:
+            last_err = exc
+            wait_s = min(3 * (2 ** min(attempt, 3)), 20) + random.uniform(0.3, 1.5)
+            src_tag = getattr(h_curr, "model_src", "auto") if "h_curr" in locals() else "auto"
+            print(
+                f"    [Retry {attempt + 1}/7] {H.model}:{H.product} f{H.fxx:03d} via '{src_tag}' "
+                f"({exc.__class__.__name__}: {exc}) — switching mirror in {wait_s:.1f}s...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+
+    raise RuntimeError(
+        f"Failed after 7 retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
+    ) from last_err
+
+
+def step_is_ready(run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5") -> bool:
+    try:
+        if model == "ecmwf_ens":
+            h_ens = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
+            return bool(h_ens.idx) and len(h_ens.inventory(":tp:")) > 0
+        h = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
+        return bool(h.idx) and len(h.inventory()) > 0
+    except Exception:
+        return False
+
+
+def wait_for_batch(
+    run_dt: datetime,
+    model: str,
+    steps: list[int],
+    poll_sec: int,
+    max_wait_min: int,
+    gefs_product: str = "atmos.5",
+) -> None:
+    deadline = time.time() + max_wait_min * 60
+    gate_step = max(steps)
+    tag = MODEL_META[model]["label"]
+    print(f"[{tag}] Polling for f{gate_step:03d} ({run_dt:%Y-%m-%d %Hz})...", flush=True)
+
+    while time.time() < deadline:
+        if step_is_ready(run_dt, model, gate_step, gefs_product=gefs_product):
+            if all(step_is_ready(run_dt, model, s, gefs_product=gefs_product) for s in steps):
+                print(f"[{tag}] Batch ready through f{gate_step:03d} — generating maps now!", flush=True)
+                return
+        time.sleep(poll_sec)
+    raise TimeoutError(f"Timed out waiting for {tag} f{gate_step:03d}")
+
+
+# ---------------------------------------------------------------------------
+# Precipitation & 2m Temperature Extraction
+# ---------------------------------------------------------------------------
+def fetch_ncep_6h_precip(
+    run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5"
+) -> xr.DataArray:
+    H = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
+    search = rf":APCP:surface:{fxx - 6}-{fxx} hour acc"
+    return download_and_read_var(H, search, "tp")
+
+
+def fetch_ecmwf_51m_cum_tp_mm(run_dt: datetime, fxx: int) -> xr.DataArray:
+    if fxx == 0:
+        h0 = make_herbie(run_dt, "ecmwf_ens", 0, ec_stream="enfo")
+        tp0 = download_and_read_var(h0, ":tp:", "tp", average_ens=True)
+        return xr.zeros_like(tp0)
+
+    h_ef = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
+    return download_and_read_var(h_ef, ":tp:", "tp", average_ens=True) * 1000.0
+
+
+def get_window_precip_mm(
+    run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
+) -> xr.DataArray:
+    if model == "ecmwf":
+        tp_end = download_and_read_var(make_herbie(run_dt, "ecmwf", end_hr), ":tp:", "tp") * 1000.0
+        if start_hr == 0:
+            return tp_end
+        tp_start = (
+            download_and_read_var(make_herbie(run_dt, "ecmwf", start_hr), ":tp:", "tp") * 1000.0
+        )
+        return tp_end - tp_start
+
+    elif model == "ecmwf_ens":
+        tp_end = fetch_ecmwf_51m_cum_tp_mm(run_dt, end_hr)
+        if start_hr == 0:
+            return tp_end
+        tp_start = fetch_ecmwf_51m_cum_tp_mm(run_dt, start_hr)
+        return tp_end - tp_start
+
+    steps = list(range(start_hr + 6, end_hr + 1, 6))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        arrays = list(
+            pool.map(lambda h: fetch_ncep_6h_precip(run_dt, model, h, gefs_product), steps)
+        )
+    return sum(arrays)
+
+
+def fetch_single_t2m_k(
+    run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5"
+) -> xr.DataArray:
+    if model in ("gfs", "gefs"):
+        H = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
+        return download_and_read_var(H, ":TMP:2 m above ground:", "t2m")
+    elif model == "ecmwf":
+        H = make_herbie(run_dt, "ecmwf", fxx)
+        return download_and_read_var(H, ":2t:", "t2m")
+    elif model == "ecmwf_ens":
         h_ef = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
         return download_and_read_var(h_ef, ":2t:", "t2m", average_ens=True)
     raise ValueError(f"Unsupported model: {model}")
@@ -449,16 +669,15 @@ def make_herbie(
 def get_window_mean_t2m_k(
     run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
 ) -> xr.DataArray:
-    workers = 4
     stride = 12 if model == "ecmwf_ens" else 6
     steps = list(range(start_hr + stride, end_hr + 1, stride))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         arrays = list(pool.map(lambda h: fetch_single_t2m_k(run_dt, model, h, gefs_product), steps))
     return xr.concat(arrays, dim="step").mean(dim="step")
 
 
 # ---------------------------------------------------------------------------
-# Unified Map Renderer (Absolute, Anomaly, and Run-over-Run Delta)
+# Unified Map Renderer & HTML Table Builder
 # ---------------------------------------------------------------------------
 def render_weather_map(
     sub_da: xr.DataArray,
@@ -498,10 +717,7 @@ def render_weather_map(
         transform=ccrs.PlateCarree(),
     )
 
-    # Re-mask ocean over gridded model fields on sequential maps for crisp coastlines
-    ax.add_feature(
-        cfeature.OCEAN.with_scale("50m"), facecolor="#eef3f7", zorder=2
-    )
+    ax.add_feature(cfeature.OCEAN.with_scale("50m"), facecolor="#eef3f7", zorder=2)
     ax.add_feature(
         cfeature.COASTLINE.with_scale("50m"), linewidth=0.8, edgecolor="#333333", zorder=3
     )
@@ -609,7 +825,14 @@ def build_region_table_html(stats: dict, p_unit: str, t_unit: str) -> str:
         parts.append(f"<th style='{th_style}'>Temp Anom ({t_sym})</th>")
     parts.append(f"<th style='{th_style}'>Temp 12h &Delta; ({t_sym})</th></tr></thead><tbody>")
 
-    def _emit_row(label: str, soy_share: float, d: dict, row_bg: str = "", top_bdr: str = "", bold_name: bool = True) -> str:
+    def _emit_row(
+        label: str,
+        soy_share: float,
+        d: dict,
+        row_bg: str = "",
+        top_bdr: str = "",
+        bold_name: bool = True,
+    ) -> str:
         pa_sty = _precip_cell_style(d["anom_p"], p_unit, heavy_in=0.60)
         pd_sty = _precip_cell_style(d["delta_p"], p_unit, heavy_in=0.35)
         ta_sty = _temp_cell_style(d["anom_t"], t_unit, heavy_f=3.0)
@@ -727,71 +950,8 @@ def send_batch_email(
 
 
 # ---------------------------------------------------------------------------
-# Main Pipeline Runner
+# Background Prior-Cycle Pre-Fetcher & Main Pipeline Runner
 # ---------------------------------------------------------------------------
-def _warm_window_climo_cache(
-    active_regions: list[str], run_dt: datetime, start_hr: int, end_hr: int
-) -> None:
-    """Pre-cache any missing ERA5 DOY NetCDF slices while waiting on new model output."""
-    steps = list(range(start_hr + 6, end_hr + 1, 6))
-    valid_dts = [run_dt + timedelta(hours=fxx) for fxx in steps]
-
-    for reg_key in active_regions:
-        annual_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
-        if annual_nc.exists():
-            if reg_key not in _REGION_CLIMO_MEM:
-                _REGION_CLIMO_MEM[reg_key] = xr.open_dataset(annual_nc).load()
-            continue
-
-        needed_doys = sorted({min(v.timetuple().tm_yday, 366) for v in valid_dts})
-        missing_doys = [
-            doy
-            for doy in needed_doys
-            if not (CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc").exists()
-        ]
-        if not missing_doys:
-            continue
-
-        lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
-        lon_w_360 = (lon_w - 1.0) % 360.0
-        lon_e_360 = (lon_e + 1.0) % 360.0
-        lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
-
-        print(
-            f"  [Pre-fetch] Caching {len(missing_doys)} ERA5 climo DOY slices for {reg_key}...",
-            flush=True,
-        )
-        ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
-        max_doy = int(ds_rem.dayofyear.max())
-        clipped_doys = sorted({min(d, max_doy) for d in missing_doys})
-        lat_vals = ds_rem.latitude.values
-        lat_slice = (
-            slice(lat_pad_n, lat_pad_s)
-            if lat_vals[0] > lat_vals[-1]
-            else slice(lat_pad_s, lat_pad_n)
-        )
-        sub = ds_rem.sel(
-            dayofyear=clipped_doys,
-            latitude=lat_slice,
-            longitude=slice(lon_w_360, lon_e_360),
-        ).load()
-        sub = normalize_grid(sub)
-        for doy in clipped_doys:
-            s_doy = sub.sel(dayofyear=doy, drop=True)
-            ds_one = xr.Dataset(
-                {
-                    "tp_6hr_mm": (
-                        s_doy["total_precipitation_6hr"].clip(min=0.0) * 1000.0
-                    ).astype("float32"),
-                    "t2m_k": s_doy["2m_temperature"].astype("float32"),
-                }
-            )
-            doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
-            tmp_nc = doy_nc.with_suffix(".tmp.nc")
-            ds_one.to_netcdf(tmp_nc)
-            tmp_nc.replace(doy_nc)
-
-
 def prefetch_batch_baseline(
     prev_dt: datetime,
     run_dt: datetime,
@@ -805,7 +965,6 @@ def prefetch_batch_baseline(
     active_regions: list[str],
     show_anom: bool,
 ) -> tuple[xr.DataArray, xr.DataArray]:
-    """Pre-load polygons, ERA5 climo slices, and prior-cycle grids while polling for new run."""
     print(
         f"  [Pre-fetch] Loading {label} prior-cycle ({prev_dt:%m/%d %Hz}) baseline & climo in background...",
         flush=True,
@@ -871,11 +1030,12 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     ]
 
     scope_tag = "US & SA Soy" if "US_Corn_Soy" in active_regions else "SA Soy"
+    t_stride = 12 if model == "ecmwf_ens" else 6
 
     for label, n_start, n_end, p_start, p_end in batches:
         gefs_prod = "atmos.25" if (model == "gefs" and p_end <= 240) else "atmos.5"
+        required_new_steps = list(range(n_start + t_stride, n_end + 1, t_stride))
 
-        required_new_steps = list(range(n_start + 6, n_end + 1, 6))
         with ThreadPoolExecutor(max_workers=1) as bg_pool:
             baseline_future = bg_pool.submit(
                 prefetch_batch_baseline,
@@ -899,7 +1059,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
                 st["max_wait_minutes"],
                 gefs_product=gefs_prod,
             )
-            print(f"  -> Downloading {label} latest run ({run_dt:%Hz}) grids...", flush=True)
+            print(f"  -> Downloading {label} latest run ({run_dt:%Y-%m-%d %Hz}) grids...", flush=True)
             new_p_mm = get_window_precip_mm(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
             new_t_k = get_window_mean_t2m_k(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
             prev_p_mm, prev_t_k = baseline_future.result()
@@ -963,7 +1123,6 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
 
             reg_rows: list[tuple[str, str, str]] = []
 
-            # 1. Absolute Forecast Maps (latest run only)
             if show_abs:
                 p_abs_cid, t_abs_cid = f"{reg_key}_abs_precip", f"{reg_key}_abs_temp"
                 images[p_abs_cid] = render_weather_map(
@@ -992,7 +1151,6 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
                 )
                 reg_rows.append((f"1. {label} Absolute Forecast ({run_dt:%Hz} Run)", p_abs_cid, t_abs_cid))
 
-            # 2. Climatological Anomaly Maps (latest run vs ERA5 1990-2019 normal)
             if anom_p_sub is not None and anom_t_sub is not None:
                 p_anom_cid, t_anom_cid = f"{reg_key}_anom_precip", f"{reg_key}_anom_temp"
                 images[p_anom_cid] = render_weather_map(
@@ -1024,7 +1182,6 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
                     (f"{row_num}. {label} Climatological Anomaly (vs. ERA5 1990–2019 Normal)", p_anom_cid, t_anom_cid)
                 )
 
-            # 3. Run-over-Run Change Maps (latest run vs prior 12h cycle)
             p_ror_cid, t_ror_cid = f"{reg_key}_ror_precip", f"{reg_key}_ror_temp"
             images[p_ror_cid] = render_weather_map(
                 delta_p_sub,
@@ -1088,7 +1245,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", choices=["gfs", "gefs", "ecmwf", "ecmwf_ens"], required=True)
-    parser.add_argument("--date", help="YYYY-MM-DD (UTC), defaults to current UTC date")
+    parser.add_argument("--date", help="YYYY-MM-DD (UTC), defaults to most recent matching cycle")
     parser.add_argument("--cycle", choices=["00", "12"], required=True)
     parser.add_argument("--config", default="config.yaml")
     args = parser.parse_args()
@@ -1096,6 +1253,19 @@ if __name__ == "__main__":
     with open(args.config, "r") as f:
         config = yaml.safe_load(f)
 
-    date_str = args.date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    init_time = datetime.strptime(f"{date_str} {args.cycle}", "%Y-%m-%d %H").replace(tzinfo=timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    if args.date:
+        init_time = datetime.strptime(f"{args.date} {args.cycle}", "%Y-%m-%d %H").replace(
+            tzinfo=timezone.utc
+        )
+    else:
+        init_time = datetime.strptime(
+            f"{now_utc:%Y-%m-%d} {args.cycle}", "%Y-%m-%d %H"
+        ).replace(tzinfo=timezone.utc)
+        # If UTC midnight already rolled over (e.g., 7 PM MST = 02z next UTC day) and --cycle 12
+        # is requested without --date, step back 1 day instead of targeting a future 12z run
+        if init_time > now_utc:
+            init_time -= timedelta(days=1)
+
+    print(f"Resolved target model cycle: {args.model.upper()} {init_time:%Y-%m-%d %Hz}", flush=True)
     run_cycle(args.model, init_time, config)
