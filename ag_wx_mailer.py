@@ -935,6 +935,100 @@ def send_batch_email(
 # ---------------------------------------------------------------------------
 # Main Pipeline Runner
 # ---------------------------------------------------------------------------
+def _warm_window_climo_cache(
+    active_regions: list[str], run_dt: datetime, start_hr: int, end_hr: int
+) -> None:
+    """Pre-cache any missing ERA5 DOY NetCDF slices while waiting on new model output."""
+    steps = list(range(start_hr + 6, end_hr + 1, 6))
+    valid_dts = [run_dt + timedelta(hours=fxx) for fxx in steps]
+
+    for reg_key in active_regions:
+        annual_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
+        if annual_nc.exists():
+            if reg_key not in _REGION_CLIMO_MEM:
+                _REGION_CLIMO_MEM[reg_key] = xr.open_dataset(annual_nc).load()
+            continue
+
+        needed_doys = sorted({min(v.timetuple().tm_yday, 366) for v in valid_dts})
+        missing_doys = [
+            doy
+            for doy in needed_doys
+            if not (CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc").exists()
+        ]
+        if not missing_doys:
+            continue
+
+        lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
+        lon_w_360 = (lon_w - 1.0) % 360.0
+        lon_e_360 = (lon_e + 1.0) % 360.0
+        lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
+
+        print(
+            f"  [Pre-fetch] Caching {len(missing_doys)} ERA5 climo DOY slices for {reg_key}...",
+            flush=True,
+        )
+        ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
+        max_doy = int(ds_rem.dayofyear.max())
+        clipped_doys = sorted({min(d, max_doy) for d in missing_doys})
+        lat_vals = ds_rem.latitude.values
+        lat_slice = (
+            slice(lat_pad_n, lat_pad_s)
+            if lat_vals[0] > lat_vals[-1]
+            else slice(lat_pad_s, lat_pad_n)
+        )
+        sub = ds_rem.sel(
+            dayofyear=clipped_doys,
+            latitude=lat_slice,
+            longitude=slice(lon_w_360, lon_e_360),
+        ).load()
+        sub = normalize_grid(sub)
+        for doy in clipped_doys:
+            s_doy = sub.sel(dayofyear=doy, drop=True)
+            ds_one = xr.Dataset(
+                {
+                    "tp_6hr_mm": (
+                        s_doy["total_precipitation_6hr"].clip(min=0.0) * 1000.0
+                    ).astype("float32"),
+                    "t2m_k": s_doy["2m_temperature"].astype("float32"),
+                }
+            )
+            doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
+            tmp_nc = doy_nc.with_suffix(".tmp.nc")
+            ds_one.to_netcdf(tmp_nc)
+            tmp_nc.replace(doy_nc)
+
+
+def prefetch_batch_baseline(
+    prev_dt: datetime,
+    run_dt: datetime,
+    model: str,
+    label: str,
+    n_start: int,
+    n_end: int,
+    p_start: int,
+    p_end: int,
+    gefs_prod: str,
+    active_regions: list[str],
+    show_anom: bool,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """Pre-load polygons, ERA5 climo slices, and prior-cycle grids while polling for new run."""
+    print(
+        f"  [Pre-fetch] Loading {label} prior-cycle ({prev_dt:%m/%d %Hz}) baseline & climo in background...",
+        flush=True,
+    )
+    load_admin1_geometries()
+    if show_anom:
+        try:
+            _warm_window_climo_cache(active_regions, run_dt, n_start, n_end)
+        except Exception as exc:
+            print(f"  [Pre-fetch Warning] Climo warm-up skipped ({exc})", flush=True)
+
+    prev_p_mm = get_window_precip_mm(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
+    prev_t_k = get_window_mean_t2m_k(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
+    print(f"  [Pre-fetch] {label} prior-cycle baseline ready in memory!", flush=True)
+    return prev_p_mm, prev_t_k
+
+
 def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     prev_dt = run_dt - timedelta(hours=12)
     st = cfg["settings"]
@@ -988,21 +1082,33 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
         gefs_prod = "atmos.25" if (model == "gefs" and p_end <= 240) else "atmos.5"
 
         required_new_steps = list(range(n_start + 6, n_end + 1, 6))
-        wait_for_batch(
-            run_dt,
-            model,
-            required_new_steps,
-            st["poll_interval_seconds"],
-            st["max_wait_minutes"],
-            gefs_product=gefs_prod,
-        )
-
-        print(f"  -> Downloading & computing {label} forecast, anomaly, and 12h delta...", flush=True)
-        new_p_mm = get_window_precip_mm(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
-        prev_p_mm = get_window_precip_mm(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
-
-        new_t_k = get_window_mean_t2m_k(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
-        prev_t_k = get_window_mean_t2m_k(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
+        with ThreadPoolExecutor(max_workers=1) as bg_pool:
+            baseline_future = bg_pool.submit(
+                prefetch_batch_baseline,
+                prev_dt,
+                run_dt,
+                model,
+                label,
+                n_start,
+                n_end,
+                p_start,
+                p_end,
+                gefs_prod,
+                active_regions,
+                show_anom,
+            )
+            wait_for_batch(
+                run_dt,
+                model,
+                required_new_steps,
+                st["poll_interval_seconds"],
+                st["max_wait_minutes"],
+                gefs_product=gefs_prod,
+            )
+            print(f"  -> Downloading {label} latest run ({run_dt:%Hz}) grids...", flush=True)
+            new_p_mm = get_window_precip_mm(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
+            new_t_k = get_window_mean_t2m_k(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
+            prev_p_mm, prev_t_k = baseline_future.result()
 
         valid_start = run_dt + timedelta(hours=n_start)
         valid_end = run_dt + timedelta(hours=n_end)
