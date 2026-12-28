@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import random
@@ -47,7 +48,7 @@ WB2_ERA5_CLIMO_URI = (
 # Thread Lock, Sticky Mirror State, Scratch Caches & Soybean Weights
 # ---------------------------------------------------------------------------
 _CFGRIB_LOCK = threading.Lock()
-_PREFERRED_IFS_MIRROR: list[str] = ["aws", "azure", "google"]
+_PREFERRED_IFS_MIRROR: list[str] = ["aws", "google"]
 
 HERBIE_SCRATCH = os.path.join(tempfile.gettempdir(), "agwx_herbie_cache")
 os.makedirs(HERBIE_SCRATCH, exist_ok=True)
@@ -56,10 +57,17 @@ CLIMO_CACHE_DIR = Path.home() / ".cache" / "agwx_climo"
 CLIMO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 MODEL_META = {
-    "gfs": {"label": "GFS Det (0.25°)", "is_ens": False},
-    "gefs": {"label": "GEFS 31-Member Mean", "is_ens": True},
-    "ecmwf": {"label": "ECMWF IFS Det (0.25°)", "is_ens": False},
-    "ecmwf_ens": {"label": "ECMWF ENS 51-Member Mean (0.25°)", "is_ens": True},
+    "gfs": {"label": "GFS Det (0.25°)", "short": "GFS", "is_ens": False},
+    "gefs": {"label": "GEFS 31-Member Mean", "short": "GEFS", "is_ens": True},
+    "ecmwf": {"label": "ECMWF AIFS Single (0.25°)", "short": "AIFS", "is_ens": False},
+    "ecmwf_ens": {"label": "ECMWF AIFS ENS 51-Member Mean (0.25°)", "short": "AIFS-ENS", "is_ens": True},
+    "aifs": {"label": "ECMWF AIFS Single (0.25°)", "short": "AIFS", "is_ens": False},
+    "aifs_ens": {"label": "ECMWF AIFS ENS 51-Member Mean (0.25°)", "short": "AIFS-ENS", "is_ens": True},
+}
+
+ECMWF_MIRROR_ROOTS = {
+    "aws": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+    "google": "https://storage.googleapis.com/ecmwf-open-data",
 }
 
 REGIONS = {
@@ -668,11 +676,185 @@ def download_and_read_var(
     ) from last_err
 
 
+def _is_aifs_model(model: str) -> bool:
+    return model in ("ecmwf", "ecmwf_ens", "aifs", "aifs_ens")
+
+
+def _is_aifs_ens(model: str) -> bool:
+    return model in ("ecmwf_ens", "aifs_ens")
+
+
+def _aifs_rel_paths(run_dt: datetime, model: str, fxx: int) -> list[str]:
+    ymd = run_dt.strftime("%Y%m%d")
+    cyc = f"{run_dt.hour:02d}z"
+    stamp = run_dt.strftime("%Y%m%d%H0000")
+    if _is_aifs_ens(model):
+        base = f"{ymd}/{cyc}/aifs-ens/0p25/enfo/{stamp}-{fxx}h-enfo"
+        return [f"{base}-cf", f"{base}-pf"]
+    base = f"{ymd}/{cyc}/aifs-single/0p25/oper/{stamp}-{fxx}h-oper-fc"
+    return [base]
+
+
+def _parse_aifs_index_spans(idx_text: str, param: str) -> list[tuple[int, int | None]]:
+    spans: list[list[int | None]] = []
+    rows = []
+    for line in idx_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        if rec.get("param") == param:
+            sb = int(rec["_offset"])
+            ln = rec.get("_length")
+            eb = (sb + int(ln) - 1) if ln is not None else None
+            rows.append((sb, eb))
+    for sb, eb in sorted(rows, key=lambda x: x[0]):
+        if spans and spans[-1][1] is not None and eb is not None and sb <= (spans[-1][1] + 65536):
+            spans[-1][1] = max(spans[-1][1], eb)
+        else:
+            spans.append([sb, eb])
+    return [(s[0], s[1]) for s in spans]
+
+
+def _aifs_step_is_ready(run_dt: datetime, model: str, fxx: int) -> bool:
+    rel_list = _aifs_rel_paths(run_dt, model, fxx)
+    mirrors = list(_PREFERRED_IFS_MIRROR) + [
+        m for m in ("aws", "google") if m not in _PREFERRED_IFS_MIRROR
+    ]
+    for mir in mirrors:
+        root = ECMWF_MIRROR_ROOTS[mir]
+        ok_all = True
+        for rel in rel_list:
+            try:
+                r = requests.get(f"{root}/{rel}.index", timeout=(6, 15))
+                if r.status_code != 200 or '"param": "tp"' not in r.text and '"param":"tp"' not in r.text:
+                    ok_all = False
+                    break
+            except Exception:
+                ok_all = False
+                break
+        if ok_all:
+            return True
+    return False
+
+
+def fetch_aifs_var(
+    run_dt: datetime, model: str, fxx: int, param: str, var_name: str
+) -> xr.DataArray:
+    """
+    Download AIFS Single (oper-fc) or AIFS ENS 51-member mean (enfo-cf + enfo-pf)
+    via coalesced HTTP Range requests across AWS S3 and Google Cloud mirrors.
+    """
+    global _PREFERRED_IFS_MIRROR
+    rel_list = _aifs_rel_paths(run_dt, model, fxx)
+    is_ens = _is_aifs_ens(model)
+    mirrors = list(_PREFERRED_IFS_MIRROR) + [
+        m for m in ("aws", "google") if m not in _PREFERRED_IFS_MIRROR
+    ]
+    max_attempts = 10
+    last_err = None
+
+    for attempt in range(max_attempts):
+        mir = mirrors[attempt % len(mirrors)]
+        root = ECMWF_MIRROR_ROOTS[mir]
+        out_file = (
+            Path(HERBIE_SCRATCH)
+            / f"aifs_{model}_{run_dt:%Y%m%d%H}_f{fxx:03d}_{param}_{threading.get_ident()}.grib2"
+        )
+        try:
+            with requests.Session() as sess, open(out_file, "wb") as fout:
+                for rel in rel_list:
+                    idx_resp = sess.get(
+                        f"{root}/{rel}.index",
+                        headers={"User-Agent": "agwx-mailer/1.0"},
+                        timeout=(8, 25),
+                    )
+                    if idx_resp.status_code != 200:
+                        idx_resp.raise_for_status()
+                    spans = _parse_aifs_index_spans(idx_resp.text, param)
+                    if not spans:
+                        raise KeyError(f"Param '{param}' not in {rel}.index on {mir}")
+                    for sb, eb in spans:
+                        rng = f"bytes={sb}-{eb}" if eb is not None else f"bytes={sb}-"
+                        g_resp = sess.get(
+                            f"{root}/{rel}.grib2",
+                            headers={"User-Agent": "agwx-mailer/1.0", "Range": rng},
+                            timeout=(10, 60),
+                        )
+                        if g_resp.status_code not in (200, 206):
+                            g_resp.raise_for_status()
+                        fout.write(g_resp.content)
+
+            if _PREFERRED_IFS_MIRROR[0] != mir:
+                _PREFERRED_IFS_MIRROR = [mir] + [m for m in ("aws", "google") if m != mir]
+                print(f"    [Mirror] Locked onto healthy AIFS mirror: '{mir}'", flush=True)
+
+            with _CFGRIB_LOCK:
+                datasets = cfgrib.open_datasets(str(out_file), backend_kwargs={"indexpath": ""})
+                if is_ens:
+                    member_sum = None
+                    member_count = 0
+                    units_attr = ""
+                    for d in datasets:
+                        if var_name in d:
+                            ds = normalize_grid(d)
+                            da = ds[var_name].load()
+                            units_attr = units_attr or str(da.attrs.get("units", ""))
+                            if "number" in da.dims:
+                                member_count += int(da.sizes["number"])
+                                part = da.sum(dim="number")
+                            else:
+                                member_count += 1
+                                part = da
+                            member_sum = part if member_sum is None else (member_sum + part)
+                        d.close()
+                    if member_sum is not None and member_count > 0:
+                        res = member_sum / float(member_count)
+                        res.attrs["units"] = units_attr
+                        return res
+                else:
+                    for d in datasets:
+                        if var_name in d:
+                            ds = normalize_grid(d)
+                            da = ds[var_name].load()
+                            d.close()
+                            return da
+                        d.close()
+                avail = [list(d.data_vars) for d in datasets]
+                raise KeyError(f"Variable '{var_name}' not decoded in {out_file}; found {avail}")
+
+        except Exception as exc:
+            last_err = exc
+            wait_s = min(4 * (2 ** min(attempt, 3)), 35) + random.uniform(0.8, 3.5)
+            print(
+                f"    [Retry {attempt + 1}/{max_attempts}] AIFS({model}) f{fxx:03d} '{param}' via '{mir}' "
+                f"({exc.__class__.__name__}: {exc}) — switching mirror in {wait_s:.1f}s...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+        finally:
+            try:
+                out_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    raise RuntimeError(
+        f"Failed after {max_attempts} retries on AIFS({model}) f{fxx:03d} ({param})"
+    ) from last_err
+
+
+def _tp_to_mm(da: xr.DataArray) -> xr.DataArray:
+    """Convert GRIB total precipitation to mm (handles both 'm' in IFS and 'kg m**-2' in AIFS)."""
+    u = str(da.attrs.get("units", "")).strip().lower()
+    if u in ("m", "meter", "meters", "metre", "metres"):
+        return da * 1000.0
+    return da
+
+
 def step_is_ready(run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5") -> bool:
     try:
-        if model == "ecmwf_ens":
-            h_ens = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
-            return bool(h_ens.idx) and len(h_ens.inventory(":tp:")) > 0
+        if _is_aifs_model(model):
+            return _aifs_step_is_ready(run_dt, model, fxx)
         h = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
         return bool(h.idx) and len(h.inventory()) > 0
     except Exception:
@@ -702,7 +884,7 @@ def wait_for_batch(
 
 
 # ---------------------------------------------------------------------------
-# Precipitation & 2m Temperature Extraction
+# Precipitation & 2m Temperature Extraction (NCEP + ECMWF AIFS Single/ENS)
 # ---------------------------------------------------------------------------
 def fetch_ncep_6h_precip(
     run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5"
@@ -712,34 +894,23 @@ def fetch_ncep_6h_precip(
     return download_and_read_var(H, search, "tp")
 
 
-def fetch_ecmwf_51m_cum_tp_mm(run_dt: datetime, fxx: int) -> xr.DataArray:
+def fetch_aifs_cum_tp_mm(run_dt: datetime, model: str, fxx: int) -> xr.DataArray:
     if fxx == 0:
-        h0 = make_herbie(run_dt, "ecmwf_ens", 0, ec_stream="enfo")
-        tp0 = download_and_read_var(h0, ":tp:", "tp", average_ens=True)
-        return xr.zeros_like(tp0)
-
-    h_ef = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
-    return download_and_read_var(h_ef, ":tp:", "tp", average_ens=True) * 1000.0
+        t0 = fetch_aifs_var(run_dt, model, 0, "2t", "t2m")
+        return xr.zeros_like(t0)
+    da = fetch_aifs_var(run_dt, model, fxx, "tp", "tp")
+    return _tp_to_mm(da).clip(min=0.0)
 
 
 def get_window_precip_mm(
     run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
 ) -> xr.DataArray:
-    if model == "ecmwf":
-        tp_end = download_and_read_var(make_herbie(run_dt, "ecmwf", end_hr), ":tp:", "tp") * 1000.0
+    if _is_aifs_model(model):
+        tp_end = fetch_aifs_cum_tp_mm(run_dt, model, end_hr)
         if start_hr == 0:
             return tp_end
-        tp_start = (
-            download_and_read_var(make_herbie(run_dt, "ecmwf", start_hr), ":tp:", "tp") * 1000.0
-        )
-        return tp_end - tp_start
-
-    elif model == "ecmwf_ens":
-        tp_end = fetch_ecmwf_51m_cum_tp_mm(run_dt, end_hr)
-        if start_hr == 0:
-            return tp_end
-        tp_start = fetch_ecmwf_51m_cum_tp_mm(run_dt, start_hr)
-        return tp_end - tp_start
+        tp_start = fetch_aifs_cum_tp_mm(run_dt, model, start_hr)
+        return (tp_end - tp_start).clip(min=0.0)
 
     steps = list(range(start_hr + 6, end_hr + 1, 6))
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -755,19 +926,15 @@ def fetch_single_t2m_k(
     if model in ("gfs", "gefs"):
         H = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
         return download_and_read_var(H, ":TMP:2 m above ground:", "t2m")
-    elif model == "ecmwf":
-        H = make_herbie(run_dt, "ecmwf", fxx)
-        return download_and_read_var(H, ":2t:", "t2m")
-    elif model == "ecmwf_ens":
-        h_ef = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
-        return download_and_read_var(h_ef, ":2t:", "t2m", average_ens=True)
+    elif _is_aifs_model(model):
+        return fetch_aifs_var(run_dt, model, fxx, "2t", "t2m")
     raise ValueError(f"Unsupported model: {model}")
 
 
 def get_window_mean_t2m_k(
     run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
 ) -> xr.DataArray:
-    stride = 12 if model == "ecmwf_ens" else 6
+    stride = 12 if _is_aifs_ens(model) else 6
     steps = list(range(start_hr + stride, end_hr + 1, stride))
     with ThreadPoolExecutor(max_workers=4) as pool:
         arrays = list(pool.map(lambda h: fetch_single_t2m_k(run_dt, model, h, gefs_product), steps))
@@ -1131,7 +1298,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
         t_abs_lbl = "Forecast Mean 2m Temperature (°C)"
         t_anom_lbl = "Mean 2m Temp Anomaly vs. ERA5 30-Yr Normal (°C | Blue = Cooler, Red = Hotter)"
 
-    is_ec = model in ("ecmwf", "ecmwf_ens")
+    is_ec = _is_aifs_model(model)
     b3_new_end = 348 if is_ec else 360
     batches = [
         ("Days 1-5", 0, 120, 12, 132),
@@ -1140,7 +1307,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     ]
 
     scope_tag = "US & SA Soy" if "US_Corn_Soy" in active_regions else "SA Soy"
-    t_stride = 12 if model == "ecmwf_ens" else 6
+    t_stride = 12 if _is_aifs_ens(model) else 6
 
     for label, n_start, n_end, p_start, p_end in batches:
         gefs_prod = "atmos.25" if (model == "gefs" and p_end <= 240) else "atmos.5"
@@ -1335,7 +1502,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
             )
             table_html_by_region[reg_key] = build_region_table_html(reg_stats, p_unit, t_unit)
 
-        short_tag = model.upper().replace("_", "-")
+        short_tag = MODEL_META[model]["short"]
         subject = f"[{short_tag} {run_dt:%Hz}] {label} {scope_tag} Forecast, Anom & Δ ({run_dt:%b %d})"
         send_batch_email(
             cfg,
@@ -1354,7 +1521,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", choices=["gfs", "gefs", "ecmwf", "ecmwf_ens"], required=True)
+    parser.add_argument("--model", choices=["gfs", "gefs", "ecmwf", "ecmwf_ens", "aifs", "aifs_ens"], required=True)
     parser.add_argument("--date", help="YYYY-MM-DD (UTC), defaults to most recent matching cycle")
     parser.add_argument("--cycle", choices=["00", "12"], required=True)
     parser.add_argument("--config", default="config.yaml")

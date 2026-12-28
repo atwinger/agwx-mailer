@@ -8,23 +8,25 @@ on:
     # 2. GEFS 31-Member Mean (launches at T+4h20m UTC ahead of f120)
     - cron: "20 4 * * *"
     - cron: "20 16 * * *"
-    # 3. ECMWF IFS 0.25° Deterministic (launches at T+5h30m UTC ahead of f120)
-    - cron: "30 5 * * *"
-    - cron: "30 17 * * *"
-    # 4. ECMWF ENS 51-Member Mean (launches at T+5h50m UTC ahead of f120)
-    - cron: "50 5 * * *"
-    - cron: "50 17 * * *"
+    # 3. ECMWF AIFS Single 0.25° (launches at T+5h15m UTC ahead of ~T+5h32m release)
+    - cron: "15 5 * * *"
+    - cron: "15 17 * * *"
+    # 4. ECMWF AIFS ENS 51-Member Mean 0.25° (launches at T+6h35m UTC ahead of ~T+7h00m f120 stream)
+    - cron: "35 6 * * *"
+    - cron: "35 18 * * *"
 
   workflow_dispatch:
     inputs:
       model:
         description: "Weather model stream"
         required: true
-        default: "gfs"
+        default: "aifs"
         type: choice
         options:
           - gfs
           - gefs
+          - aifs
+          - aifs_ens
           - ecmwf
           - ecmwf_ens
       cycle:
@@ -36,7 +38,7 @@ on:
           - "00"
           - "12"
       date:
-        description: "Optional YYYY-MM-DD (leave blank for current UTC date)"
+        description: "Optional YYYY-MM-DD (leave blank for most recent cycle)"
         required: false
         default: ""
       test_only:
@@ -66,14 +68,14 @@ jobs:
             echo "date=${{ inputs.date }}" >> "$GITHUB_OUTPUT"
           else
             case "${{ github.event.schedule }}" in
-              "35 3 * * *")  MODEL="gfs";       CYCLE="00" ;;
-              "35 15 * * *") MODEL="gfs";       CYCLE="12" ;;
-              "20 4 * * *")  MODEL="gefs";      CYCLE="00" ;;
-              "20 16 * * *") MODEL="gefs";      CYCLE="12" ;;
-              "30 5 * * *")  MODEL="ecmwf";     CYCLE="00" ;;
-              "30 17 * * *") MODEL="ecmwf";     CYCLE="12" ;;
-              "50 5 * * *")  MODEL="ecmwf_ens"; CYCLE="00" ;;
-              "50 17 * * *") MODEL="ecmwf_ens"; CYCLE="12" ;;
+              "35 3 * * *")  MODEL="gfs";      CYCLE="00" ;;
+              "35 15 * * *") MODEL="gfs";      CYCLE="12" ;;
+              "20 4 * * *")  MODEL="gefs";     CYCLE="00" ;;
+              "20 16 * * *") MODEL="gefs";     CYCLE="12" ;;
+              "15 5 * * *")  MODEL="aifs";     CYCLE="00" ;;
+              "15 17 * * *") MODEL="aifs";     CYCLE="12" ;;
+              "35 6 * * *")  MODEL="aifs_ens"; CYCLE="00" ;;
+              "35 18 * * *") MODEL="aifs_ens"; CYCLE="12" ;;
               *) echo "Unknown schedule: ${{ github.event.schedule }}"; exit 1 ;;
             esac
             echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
