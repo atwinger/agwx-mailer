@@ -24,7 +24,7 @@ import shapely
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, ListedColormap, Normalize, TwoSlopeNorm
+from matplotlib.colors import FuncNorm, LinearSegmentedColormap, Normalize, TwoSlopeNorm
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import cartopy.io.shapereader as shpreader
@@ -113,31 +113,48 @@ CMAP_TEMP_DIV = LinearSegmentedColormap.from_list(
     ["#053061", "#2166ac", "#67a9cf", "#ffffff", "#ef8a62", "#b2182b", "#67001f"],
     N=256,
 )
-# WPC-style non-linear 5-day QPF bins so 0.25"-1.00" rains stand out clearly while preserving 6"+ headroom
-QPF_BOUNDS_IN = [0.0, 0.05, 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00]
+# Smooth non-linear 5-day QPF anchor knots: stretches 0.05"-1.00" across rich greens -> cyan-blue
+QPF_KNOTS_IN = [0.0, 0.05, 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00]
 QPF_TICKS_IN = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
-QPF_BOUNDS_MM = [0.0, 1.0, 2.5, 5.0, 10.0, 18.0, 25.0, 38.0, 50.0, 65.0, 80.0, 100.0, 125.0, 150.0]
-QPF_TICKS_MM = [0, 2.5, 5, 10, 25, 38, 50, 80, 100, 125, 150]
+QPF_KNOTS_MM = [0.0, 1.0, 2.5, 6.0, 12.5, 19.0, 25.0, 38.0, 50.0, 65.0, 80.0, 100.0, 125.0, 150.0]
+QPF_TICKS_MM = [0, 2.5, 6, 12.5, 25, 38, 50, 80, 100, 125, 150]
+QPF_NORM_POS = np.linspace(0.0, 1.0, len(QPF_KNOTS_IN))
+QPF_COLORS = [
+    "#ffffff",  # 0.00": Dry white
+    "#eef8d8",  # 0.05": Trace / soft tint
+    "#cdebb0",  # 0.10": Light lime
+    "#8fd175",  # 0.25": Distinct light-medium green
+    "#3ca852",  # 0.50": Rich green
+    "#0b773c",  # 0.75": Deep emerald green
+    "#1a8ec1",  # 1.00": Strong cyan-blue
+    "#205da8",  # 1.50": Cobalt blue
+    "#112f85",  # 2.00": Deep navy
+    "#6a51a3",  # 2.50": Royal purple
+    "#a11b9e",  # 3.00": Vivid magenta
+    "#cb181d",  # 4.00": Crimson red
+    "#e6550d",  # 5.00": Deep orange-red
+    "#fd8d3c",  # 6.00": Bright amber-orange
+]
 
-CMAP_PRECIP_ABS = ListedColormap(
-    [
-        "#ffffff",  # 0.00 - 0.05": Dry / trace
-        "#d9f0a3",  # 0.05 - 0.10": Very light lime
-        "#addd8e",  # 0.10 - 0.25": Light green
-        "#78c679",  # 0.25 - 0.50": Medium green
-        "#31a354",  # 0.50 - 0.75": Rich green
-        "#006837",  # 0.75 - 1.00": Deep emerald green
-        "#1d91c0",  # 1.00 - 1.50": Strong cyan-blue (1" pops clearly!)
-        "#225ea8",  # 1.50 - 2.00": Cobalt blue
-        "#0c2c84",  # 2.00 - 2.50": Deep navy
-        "#6a51a3",  # 2.50 - 3.00": Royal purple
-        "#9e189e",  # 3.00 - 4.00": Vivid magenta
-        "#cb181d",  # 4.00 - 5.00": Crimson red
-        "#f16913",  # 5.00 - 6.00": Heavy orange-red
-    ],
-    name="precip_abs_qpf",
+CMAP_PRECIP_ABS = LinearSegmentedColormap.from_list(
+    "precip_abs_smooth_qpf",
+    list(zip(QPF_NORM_POS, QPF_COLORS)),
+    N=512,
 )
-CMAP_PRECIP_ABS.set_over("#fd8d3c")
+CMAP_PRECIP_ABS.set_over("#feb24c")
+
+
+def _make_smooth_qpf_norm(knots: list[float]) -> FuncNorm:
+    k_arr = np.asarray(knots, dtype=float)
+    u_arr = np.linspace(0.0, 1.0, len(k_arr))
+
+    def _forward(x):
+        return np.interp(x, k_arr, u_arr)
+
+    def _inverse(u):
+        return np.interp(u, u_arr, k_arr)
+
+    return FuncNorm((_forward, _inverse), vmin=float(k_arr[0]), vmax=float(k_arr[-1]))
 CMAP_TEMP_ABS = LinearSegmentedColormap.from_list(
     "temp_abs",
     ["#2c7bb6", "#abd9e9", "#ffffbf", "#fdae61", "#d7191c", "#7f0000"],
@@ -724,9 +741,9 @@ def render_weather_map(
 
     qpf_ticks = None
     if not diverging and cmap is CMAP_PRECIP_ABS:
-        bounds = QPF_BOUNDS_MM if vmax > 25.0 else QPF_BOUNDS_IN
+        knots = QPF_KNOTS_MM if vmax > 25.0 else QPF_KNOTS_IN
         qpf_ticks = QPF_TICKS_MM if vmax > 25.0 else QPF_TICKS_IN
-        norm = BoundaryNorm(bounds, ncolors=cmap.N, clip=False)
+        norm = _make_smooth_qpf_norm(knots)
     elif diverging:
         norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
     else:
@@ -764,7 +781,6 @@ def render_weather_map(
         fraction=0.046,
         extend=cbar_extend,
         ticks=qpf_ticks,
-        spacing="uniform" if qpf_ticks is not None else "proportional",
     )
     if qpf_ticks is not None and vmax <= 25.0:
         cbar.ax.set_xticklabels([f"{t:g}" for t in qpf_ticks])
