@@ -24,7 +24,7 @@ import shapely
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap, Normalize, TwoSlopeNorm
+from matplotlib.colors import BoundaryNorm, LinearSegmentedColormap, ListedColormap, Normalize, TwoSlopeNorm
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import cartopy.io.shapereader as shpreader
@@ -113,11 +113,31 @@ CMAP_TEMP_DIV = LinearSegmentedColormap.from_list(
     ["#053061", "#2166ac", "#67a9cf", "#ffffff", "#ef8a62", "#b2182b", "#67001f"],
     N=256,
 )
-CMAP_PRECIP_ABS = LinearSegmentedColormap.from_list(
-    "precip_abs",
-    ["#ffffff", "#edf8e9", "#a1d99b", "#31a354", "#1d91c0", "#225ea8", "#54278f"],
-    N=256,
+# WPC-style non-linear 5-day QPF bins so 0.25"-1.00" rains stand out clearly while preserving 6"+ headroom
+QPF_BOUNDS_IN = [0.0, 0.05, 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00, 6.00]
+QPF_TICKS_IN = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
+QPF_BOUNDS_MM = [0.0, 1.0, 2.5, 5.0, 10.0, 18.0, 25.0, 38.0, 50.0, 65.0, 80.0, 100.0, 125.0, 150.0]
+QPF_TICKS_MM = [0, 2.5, 5, 10, 25, 38, 50, 80, 100, 125, 150]
+
+CMAP_PRECIP_ABS = ListedColormap(
+    [
+        "#ffffff",  # 0.00 - 0.05": Dry / trace
+        "#d9f0a3",  # 0.05 - 0.10": Very light lime
+        "#addd8e",  # 0.10 - 0.25": Light green
+        "#78c679",  # 0.25 - 0.50": Medium green
+        "#31a354",  # 0.50 - 0.75": Rich green
+        "#006837",  # 0.75 - 1.00": Deep emerald green
+        "#1d91c0",  # 1.00 - 1.50": Strong cyan-blue (1" pops clearly!)
+        "#225ea8",  # 1.50 - 2.00": Cobalt blue
+        "#0c2c84",  # 2.00 - 2.50": Deep navy
+        "#6a51a3",  # 2.50 - 3.00": Royal purple
+        "#9e189e",  # 3.00 - 4.00": Vivid magenta
+        "#cb181d",  # 4.00 - 5.00": Crimson red
+        "#f16913",  # 5.00 - 6.00": Heavy orange-red
+    ],
+    name="precip_abs_qpf",
 )
+CMAP_PRECIP_ABS.set_over("#fd8d3c")
 CMAP_TEMP_ABS = LinearSegmentedColormap.from_list(
     "temp_abs",
     ["#2c7bb6", "#abd9e9", "#ffffbf", "#fdae61", "#d7191c", "#7f0000"],
@@ -702,11 +722,15 @@ def render_weather_map(
     ax.add_feature(cfeature.OCEAN.with_scale("50m"), facecolor="#eef3f7")
     ax.add_feature(cfeature.LAND.with_scale("50m"), facecolor="#ffffff")
 
-    norm = (
-        TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
-        if diverging
-        else Normalize(vmin=vmin, vmax=vmax)
-    )
+    qpf_ticks = None
+    if not diverging and cmap is CMAP_PRECIP_ABS:
+        bounds = QPF_BOUNDS_MM if vmax > 25.0 else QPF_BOUNDS_IN
+        qpf_ticks = QPF_TICKS_MM if vmax > 25.0 else QPF_TICKS_IN
+        norm = BoundaryNorm(bounds, ncolors=cmap.N, clip=False)
+    elif diverging:
+        norm = TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+    else:
+        norm = Normalize(vmin=vmin, vmax=vmax)
     mesh = ax.pcolormesh(
         sub_da.longitude,
         sub_da.latitude,
@@ -733,10 +757,19 @@ def render_weather_map(
     ax.add_feature(states, linewidth=0.55, edgecolor="#555555", zorder=3)
 
     cbar = plt.colorbar(
-        mesh, ax=ax, orientation="horizontal", pad=0.035, fraction=0.046, extend=cbar_extend
+        mesh,
+        ax=ax,
+        orientation="horizontal",
+        pad=0.035,
+        fraction=0.046,
+        extend=cbar_extend,
+        ticks=qpf_ticks,
+        spacing="uniform" if qpf_ticks is not None else "proportional",
     )
+    if qpf_ticks is not None and vmax <= 25.0:
+        cbar.ax.set_xticklabels([f"{t:g}" for t in qpf_ticks])
     cbar.set_label(cbar_label, fontsize=9.5, fontweight="bold")
-    cbar.ax.tick_params(labelsize=9)
+    cbar.ax.tick_params(labelsize=8.5 if qpf_ticks is not None else 9)
 
     ax.text(
         0.0,
