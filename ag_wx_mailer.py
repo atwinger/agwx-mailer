@@ -465,7 +465,7 @@ def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray
     ]
     last_err = None
 
-    for attempt in range(5):
+    for attempt in range(7):
         try:
             if attempt == 0:
                 h_curr = H
@@ -489,7 +489,7 @@ def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray
                     **extra,
                 )
 
-            local_file = h_curr.download(search, verbose=False)
+            local_file = h_curr.download(search, verbose=False, overwrite=(attempt > 0))
             if local_file is None or not Path(local_file).exists():
                 raise RuntimeError(f"Herbie download returned no file for '{search}' ({h_curr})")
 
@@ -508,14 +508,14 @@ def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray
             last_err = exc
             wait_s = min(8 * (2 ** attempt), 60)
             print(
-                f"    [Retry {attempt + 1}/5] {H.model}:{H.product} f{H.fxx:03d} "
+                f"    [Retry {attempt + 1}/7] {H.model}:{H.product} f{H.fxx:03d} "
                 f"({exc.__class__.__name__}: {exc}) — retrying in {wait_s}s...",
                 flush=True,
             )
             time.sleep(wait_s)
 
     raise RuntimeError(
-        f"Failed after 5 retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
+        f"Failed after 7 retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
     ) from last_err
 
 
@@ -524,8 +524,14 @@ def step_is_ready(run_dt: datetime, model: str, fxx: int, gefs_product: str = "a
         if model == "ecmwf_ens":
             h_ens = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
             h_ctl = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="oper")
-            return bool(h_ens.idx) and bool(h_ctl.idx)
-        return bool(make_herbie(run_dt, model, fxx, gefs_product=gefs_product).idx)
+            return (
+                bool(h_ens.idx)
+                and bool(h_ctl.idx)
+                and len(h_ens.inventory(":tp:.*:pf:")) > 0
+                and len(h_ctl.inventory(":tp:")) > 0
+            )
+        h = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
+        return bool(h.idx) and len(h.inventory()) > 0
     except Exception:
         return False
 
