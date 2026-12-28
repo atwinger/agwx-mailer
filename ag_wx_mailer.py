@@ -1,4 +1,5 @@
 import os
+import re
 import random
 import shutil
 import tempfile
@@ -17,6 +18,7 @@ from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 
 import cfgrib
+import requests
 import gcsfs
 import numpy as np
 import xarray as xr
@@ -45,7 +47,7 @@ WB2_ERA5_CLIMO_URI = (
 # Thread Lock, Sticky Mirror State, Scratch Caches & Soybean Weights
 # ---------------------------------------------------------------------------
 _CFGRIB_LOCK = threading.Lock()
-_PREFERRED_IFS_MIRROR: list[str] = ["azure", "ecmwf", "google", "aws"]
+_PREFERRED_IFS_MIRROR: list[str] = ["aws", "azure", "google"]
 
 HERBIE_SCRATCH = os.path.join(tempfile.gettempdir(), "agwx_herbie_cache")
 os.makedirs(HERBIE_SCRATCH, exist_ok=True)
@@ -367,7 +369,7 @@ def compute_window_climatology_for_region(
             t_slices.append(doy_cache[doy]["t2m_k"].sel(hour=hr, drop=True))
 
     climo_p_mm = sum(p_slices)
-    climo_t_k = xr.concat(t_slices, dim="step").mean(dim="step")
+    climo_t_k = xr.concat(t_slices, dim="step", coords="minimal", compat="override").mean(dim="step")
 
     climo_p_aligned = climo_p_mm.interp(
         latitude=target_grid_sub.latitude, longitude=target_grid_sub.longitude, method="linear"
@@ -514,24 +516,70 @@ def make_herbie(
     raise ValueError(f"Unsupported model: {model}")
 
 
+def _download_coalesced_grib_subset(h_curr: Herbie, search: str, out_path: Path) -> Path:
+    """
+    Download matching GRIB messages by merging adjacent byte ranges into 1-2 HTTP range requests
+    instead of 51 rapid-fire S3 GET requests (prevents AWS S3 503 Slow Down on ifs:enfo).
+    """
+    inv = h_curr.inventory(search)
+    if inv is None or len(inv) == 0:
+        raise RuntimeError(f"Empty inventory for '{search}' on {h_curr.grib_source}")
+
+    grib_url = h_curr.grib
+    if not grib_url:
+        raise RuntimeError(f"No GRIB URL resolved for {h_curr}")
+
+    # Build (start_byte, end_byte_inclusive_or_None) spans and coalesce contiguous/nearby ranges (<64 KB gap)
+    spans: list[list[int | None]] = []
+    for _, row in inv.sort_values("start_byte").iterrows():
+        sb = int(row["start_byte"])
+        eb_val = row.get("end_byte", None)
+        eb = None if (eb_val is None or str(eb_val) in ("", "nan", "<NA>")) else int(eb_val)
+        if spans and spans[-1][1] is not None and eb is not None and sb <= (spans[-1][1] + 65536):
+            spans[-1][1] = max(spans[-1][1], eb)
+        else:
+            spans.append([sb, eb])
+
+    headers_base = {"User-Agent": "agwx-mailer/1.0"}
+    with requests.Session() as sess, open(out_path, "wb") as fout:
+        for sb, eb in spans:
+            rng = f"bytes={sb}-{eb}" if eb is not None else f"bytes={sb}-"
+            resp = sess.get(
+                grib_url,
+                headers={**headers_base, "Range": rng},
+                timeout=(10, 60),
+            )
+            if resp.status_code not in (200, 206):
+                resp.raise_for_status()
+            fout.write(resp.content)
+
+    if not out_path.exists() or out_path.stat().st_size == 0:
+        raise RuntimeError(f"Coalesced download produced empty file for '{search}'")
+    return out_path
+
+
 def download_and_read_var(
     H: Herbie, search: str, var_name: str, average_ens: bool = False
 ) -> xr.DataArray:
-    """Download GRIB2 slice with sticky single-mirror failover (avoids AWS 503 loops)."""
+    """Download GRIB2 slice with coalesced multi-member range requests & 8-min mirror failover."""
     global _PREFERRED_IFS_MIRROR
 
+    ifs_mirrors = ["aws", "azure", "google"]
     ec_candidates = list(_PREFERRED_IFS_MIRROR) + [
-        m for m in ["azure", "ecmwf", "google", "aws"] if m not in _PREFERRED_IFS_MIRROR
+        m for m in ifs_mirrors if m not in _PREFERRED_IFS_MIRROR
     ]
     ncep_candidates = ["aws", "google", "nomads"]
+    max_attempts = 11 if H.model == "ifs" else 7
     last_err = None
 
-    for attempt in range(7):
+    for attempt in range(max_attempts):
+        h_curr = None
         try:
             if attempt == 0:
                 h_curr = H
             else:
                 if H.model == "ifs":
+                    # Cycle cleanly through aws -> azure -> google so live mirror lag clears
                     prio = [ec_candidates[attempt % len(ec_candidates)]]
                 else:
                     prio = [ncep_candidates[attempt % len(ncep_candidates)]]
@@ -549,17 +597,26 @@ def download_and_read_var(
                     **extra,
                 )
 
-            local_file = h_curr.download(search, verbose=False, overwrite=(attempt > 0))
-            if local_file is None or not Path(local_file).exists():
-                raise RuntimeError(f"Herbie download returned no file for '{search}' ({h_curr})")
+            if not getattr(h_curr, "grib", None):
+                src_hint = prio[0] if attempt > 0 else "default"
+                raise FileNotFoundError(f"GRIB not yet mirrored on '{src_hint}'")
 
-            if H.model == "ifs" and getattr(h_curr, "model_src", None):
-                good_src = h_curr.model_src
-                if _PREFERRED_IFS_MIRROR[0] != good_src:
-                    _PREFERRED_IFS_MIRROR = [good_src] + [
-                        m for m in ["azure", "ecmwf", "google", "aws"] if m != good_src
-                    ]
-                    print(f"    [Mirror] Locked onto fast IFS mirror: '{good_src}'", flush=True)
+            if average_ens and H.model == "ifs":
+                safe_tag = re.sub(r"[^a-zA-Z0-9]+", "_", search).strip("_")
+                out_file = (
+                    Path(HERBIE_SCRATCH)
+                    / f"coal_{H.model}_{H.product}_{H.date:%Y%m%d%H}_f{H.fxx:03d}_{safe_tag}_{threading.get_ident()}.grib2"
+                )
+                local_file = _download_coalesced_grib_subset(h_curr, search, out_file)
+            else:
+                local_file = h_curr.download(search, verbose=False, overwrite=(attempt > 0))
+                if local_file is None or not Path(local_file).exists():
+                    raise RuntimeError(f"Herbie download returned no file for '{search}' ({h_curr})")
+
+            good_src = getattr(h_curr, "grib_source", None)
+            if H.model == "ifs" and good_src in ifs_mirrors and _PREFERRED_IFS_MIRROR[0] != good_src:
+                _PREFERRED_IFS_MIRROR = [good_src] + [m for m in ifs_mirrors if m != good_src]
+                print(f"    [Mirror] Locked onto healthy IFS mirror: '{good_src}'", flush=True)
 
             with _CFGRIB_LOCK:
                 datasets = cfgrib.open_datasets(str(local_file), backend_kwargs={"indexpath": ""})
@@ -593,17 +650,21 @@ def download_and_read_var(
 
         except Exception as exc:
             last_err = exc
-            wait_s = min(3 * (2 ** min(attempt, 3)), 20) + random.uniform(0.3, 1.5)
-            src_tag = getattr(h_curr, "model_src", "auto") if "h_curr" in locals() else "auto"
+            # Give live ifs:enfo mirror sync up to ~7-8 mins across 11 attempts before failing
+            wait_s = min(4 * (2 ** min(attempt, 3)), 40) + random.uniform(1.0, 5.0)
+            src_tag = (
+                getattr(h_curr, "grib_source", None)
+                or (prio[0] if attempt > 0 else "primary")
+            )
             print(
-                f"    [Retry {attempt + 1}/7] {H.model}:{H.product} f{H.fxx:03d} via '{src_tag}' "
-                f"({exc.__class__.__name__}: {exc}) — switching mirror in {wait_s:.1f}s...",
+                f"    [Retry {attempt + 1}/{max_attempts}] {H.model}:{H.product} f{H.fxx:03d} via '{src_tag}' "
+                f"({exc.__class__.__name__}: {exc}) — next mirror in {wait_s:.1f}s...",
                 flush=True,
             )
             time.sleep(wait_s)
 
     raise RuntimeError(
-        f"Failed after 7 retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
+        f"Failed after {max_attempts} retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
     ) from last_err
 
 
@@ -710,7 +771,7 @@ def get_window_mean_t2m_k(
     steps = list(range(start_hr + stride, end_hr + 1, stride))
     with ThreadPoolExecutor(max_workers=4) as pool:
         arrays = list(pool.map(lambda h: fetch_single_t2m_k(run_dt, model, h, gefs_product), steps))
-    return xr.concat(arrays, dim="step").mean(dim="step")
+    return xr.concat(arrays, dim="step", coords="minimal", compat="override").mean(dim="step")
 
 
 # ---------------------------------------------------------------------------
