@@ -45,6 +45,7 @@ WB2_ERA5_CLIMO_URI = (
 # Thread Lock, Scratch Caches, Metadata & Soybean Production Weights
 # ---------------------------------------------------------------------------
 _CFGRIB_LOCK = threading.Lock()
+_PREFERRED_IFS_MIRROR: list[str] = ["azure", "ecmwf", "google", "aws"]
 HERBIE_SCRATCH = os.path.join(tempfile.gettempdir(), "agwx_herbie_cache")
 os.makedirs(HERBIE_SCRATCH, exist_ok=True)
 
@@ -436,228 +437,21 @@ def make_herbie(
             resolution="0p25",
             fxx=fxx,
             save_dir=HERBIE_SCRATCH,
-            priority=priority or ["google", "ecmwf", "azure", "aws"],
+            priority=priority or list(_PREFERRED_IFS_MIRROR),
             verbose=False,
         )
     elif model == "ecmwf_ens":
-        return Herbie(
-            naive_dt,
-            model="ifs",
-            product=ec_stream,
-            resolution="0p25",
-            fxx=fxx,
-            save_dir=HERBIE_SCRATCH,
-            priority=priority or ["google", "ecmwf", "azure", "aws"],
-            verbose=False,
-        )
-    raise ValueError(f"Unsupported model: {model}")
-
-
-def normalize_grid(ds: xr.Dataset) -> xr.Dataset:
-    if isinstance(ds, list):
-        ds = ds[0]
-    if float(ds.longitude.max()) > 180.0:
-        ds = ds.assign_coords(longitude=(((ds.longitude + 180.0) % 360.0) - 180.0))
-    return ds.sortby(["latitude", "longitude"])
-
-
-def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray:
-    """Download GRIB2 slice with single-mirror isolation on retry (bypasses AWS S3 503 loops)."""
-    import random
-    # Isolate individual mirrors on retries so an AWS HEAD=200 / GET=503 cannot keep winning selection
-    ec_single_mirrors = [
-        ["google"],
-        ["ecmwf"],
-        ["azure"],
-        ["aws"],
-        ["ecmwf", "google", "azure"],
-        ["google", "azure", "ecmwf"],
-    ]
-    ncep_single_mirrors = [
-        ["aws"],
-        ["google"],
-        ["nomads"],
-        ["google", "nomads", "aws"],
-        ["aws", "nomads", "google"],
-        ["nomads", "google", "aws"],
-    ]
-    last_err = None
-
-    for attempt in range(7):
-        try:
-            if attempt == 0:
-                h_curr = H
-            else:
-                prio = (
-                    ec_single_mirrors[(attempt - 1) % len(ec_single_mirrors)]
-                    if H.model == "ifs"
-                    else ncep_single_mirrors[(attempt - 1) % len(ncep_single_mirrors)]
-                )
-                extra = {"resolution": "0p25"} if H.model == "ifs" else {}
-                if getattr(H, "member", None):
-                    extra["member"] = H.member
-                h_curr = Herbie(
-                    H.date,
-                    model=H.model,
-                    product=H.product,
-                    fxx=H.fxx,
-                    save_dir=HERBIE_SCRATCH,
-                    priority=prio,
-                    verbose=False,
-                    **extra,
-                )
-
-            local_file = h_curr.download(search, verbose=False, overwrite=(attempt > 0))
-            if local_file is None or not Path(local_file).exists():
-                raise RuntimeError(f"Herbie download returned no file for '{search}' ({h_curr})")
-
-            with _CFGRIB_LOCK:
-                datasets = cfgrib.open_datasets(str(local_file), backend_kwargs={"indexpath": ""})
-                for d in datasets:
-                    if var_name in d:
-                        ds = normalize_grid(d)
-                        da = ds[var_name].load()
-                        d.close()
-                        return da
-                avail = [list(d.data_vars) for d in datasets]
-                raise KeyError(f"Variable '{var_name}' not found in {local_file}; found {avail}")
-
-        except Exception as exc:
-            last_err = exc
-            wait_s = min(6 * (2 ** min(attempt, 3)), 45) + random.uniform(0.5, 3.5)
-            src_tag = getattr(h_curr, "model_src", "auto") if "h_curr" in locals() else "auto"
-            print(
-                f"    [Retry {attempt + 1}/7] {H.model}:{H.product} f{H.fxx:03d} via '{src_tag}' "
-                f"({exc.__class__.__name__}: {exc}) — switching mirror in {wait_s:.1f}s...",
-                flush=True,
-            )
-            time.sleep(wait_s)
-
-    raise RuntimeError(
-        f"Failed after 7 retries on {H.model}:{H.product} f{H.fxx:03d} ({search})"
-    ) from last_err
-
-
-def step_is_ready(run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5") -> bool:
-    try:
-        if model == "ecmwf_ens":
-            h_ens = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
-            h_ctl = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="oper")
-            return (
-                bool(h_ens.idx)
-                and bool(h_ctl.idx)
-                and len(h_ens.inventory(":tp:.*:pf:")) > 0
-                and len(h_ctl.inventory(":tp:")) > 0
-            )
-        h = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
-        return bool(h.idx) and len(h.inventory()) > 0
-    except Exception:
-        return False
-
-
-def wait_for_batch(
-    run_dt: datetime,
-    model: str,
-    steps: list[int],
-    poll_sec: int,
-    max_wait_min: int,
-    gefs_product: str = "atmos.5",
-) -> None:
-    deadline = time.time() + max_wait_min * 60
-    gate_step = max(steps)
-    tag = MODEL_META[model]["label"]
-    print(f"[{tag}] Polling for f{gate_step:03d} ({run_dt:%Y-%m-%d %Hz})...", flush=True)
-
-    while time.time() < deadline:
-        if step_is_ready(run_dt, model, gate_step, gefs_product=gefs_product):
-            if all(step_is_ready(run_dt, model, s, gefs_product=gefs_product) for s in steps):
-                print(f"[{tag}] Batch ready through f{gate_step:03d} — generating maps now!", flush=True)
-                return
-        time.sleep(poll_sec)
-    raise TimeoutError(f"Timed out waiting for {tag} f{gate_step:03d}")
-
-
-# ---------------------------------------------------------------------------
-# Precipitation & 2m Temperature Extraction
-# ---------------------------------------------------------------------------
-def fetch_ncep_6h_precip(
-    run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5"
-) -> xr.DataArray:
-    H = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
-    search = rf":APCP:surface:{fxx - 6}-{fxx} hour acc"
-    return download_and_read_var(H, search, "tp")
-
-
-def fetch_ecmwf_51m_cum_tp_mm(run_dt: datetime, fxx: int) -> xr.DataArray:
-    if fxx == 0:
-        h0 = make_herbie(run_dt, "ecmwf_ens", 0, ec_stream="oper")
-        tp0 = download_and_read_var(h0, ":tp:", "tp")
-        return xr.zeros_like(tp0)
-
-    h_pf = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
-    tp_pf = download_and_read_var(h_pf, ":tp:.*:pf:", "tp")
-    n_pf = tp_pf.sizes.get("number", 50)
-    tp_pf_sum = tp_pf.sum(dim="number")
-
-    h_cf = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="oper")
-    tp_cf = download_and_read_var(h_cf, ":tp:", "tp")
-
-    return ((tp_pf_sum + tp_cf) / float(n_pf + 1)) * 1000.0
-
-
-def get_window_precip_mm(
-    run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
-) -> xr.DataArray:
-    if model == "ecmwf":
-        tp_end = download_and_read_var(make_herbie(run_dt, "ecmwf", end_hr), ":tp:", "tp") * 1000.0
-        if start_hr == 0:
-            return tp_end
-        tp_start = (
-            download_and_read_var(make_herbie(run_dt, "ecmwf", start_hr), ":tp:", "tp") * 1000.0
-        )
-        return tp_end - tp_start
-
-    elif model == "ecmwf_ens":
-        tp_end = fetch_ecmwf_51m_cum_tp_mm(run_dt, end_hr)
-        if start_hr == 0:
-            return tp_end
-        tp_start = fetch_ecmwf_51m_cum_tp_mm(run_dt, start_hr)
-        return tp_end - tp_start
-
-    steps = list(range(start_hr + 6, end_hr + 1, 6))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        arrays = list(
-            pool.map(lambda h: fetch_ncep_6h_precip(run_dt, model, h, gefs_product), steps)
-        )
-    return sum(arrays)
-
-
-def fetch_single_t2m_k(
-    run_dt: datetime, model: str, fxx: int, gefs_product: str = "atmos.5"
-) -> xr.DataArray:
-    if model in ("gfs", "gefs"):
-        H = make_herbie(run_dt, model, fxx, gefs_product=gefs_product)
-        return download_and_read_var(H, ":TMP:2 m above ground:", "t2m")
-    elif model == "ecmwf":
-        H = make_herbie(run_dt, "ecmwf", fxx)
-        return download_and_read_var(H, ":2t:", "t2m")
-    elif model == "ecmwf_ens":
-        h_pf = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
-        t_pf = download_and_read_var(h_pf, ":2t:.*:pf:", "t2m")
-        n_pf = t_pf.sizes.get("number", 50)
-        t_pf_sum = t_pf.sum(dim="number")
-
-        h_cf = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="oper")
-        t_cf = download_and_read_var(h_cf, ":2t:", "t2m")
-        return (t_pf_sum + t_cf) / float(n_pf + 1)
+        h_ef = make_herbie(run_dt, "ecmwf_ens", fxx, ec_stream="enfo")
+        return download_and_read_var(h_ef, ":2t:", "t2m", average_ens=True)
     raise ValueError(f"Unsupported model: {model}")
 
 
 def get_window_mean_t2m_k(
     run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
 ) -> xr.DataArray:
-    workers = 2 if model == "ecmwf_ens" else 4
-    steps = list(range(start_hr + 6, end_hr + 1, 6))
+    workers = 4
+    stride = 12 if model == "ecmwf_ens" else 6
+    steps = list(range(start_hr + stride, end_hr + 1, stride))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         arrays = list(pool.map(lambda h: fetch_single_t2m_k(run_dt, model, h, gefs_product), steps))
     return xr.concat(arrays, dim="step").mean(dim="step")
