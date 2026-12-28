@@ -223,52 +223,6 @@ def _open_remote_wb2_climo() -> xr.Dataset:
     return _REMOTE_CLIMO_DS
 
 
-def get_region_daily_climo_ds(reg_key: str) -> xr.Dataset:
-    """
-    Return a regional (dayofyear=366, latitude, longitude) dataset containing:
-      - tp_daily_mm: 24-hour climatological total precipitation (mm/day)
-      - t2m_by_hour_k: (hour=[0,6,12,18], dayofyear=366, lat, lon) 2m temperature (K)
-    Cached locally to ~/.cache/agwx_climo so repeat model runs need zero network I/O.
-    """
-    if reg_key in _REGION_CLIMO_MEM:
-        return _REGION_CLIMO_MEM[reg_key]
-
-    cache_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
-    if cache_nc.exists():
-        ds_cached = xr.open_dataset(cache_nc).load()
-        _REGION_CLIMO_MEM[reg_key] = ds_cached
-        return ds_cached
-
-    print(f"  [Climo] Building cached ERA5 1990-2019 climatology slice for {reg_key}...", flush=True)
-    lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
-    # Convert negative West longitudes (-104..-41) to 0..360 for WeatherBench 2 ERA5 grid
-    lon_w_360 = (lon_w - 1.0) % 360.0
-    lon_e_360 = (lon_e + 1.0) % 360.0
-    lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
-
-    ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
-    lat_vals = ds_rem.latitude.values
-    lat_slice = (
-        slice(lat_pad_n, lat_pad_s) if lat_vals[0] > lat_vals[-1] else slice(lat_pad_s, lat_pad_n)
-    )
-    sub = ds_rem.sel(latitude=lat_slice, longitude=slice(lon_w_360, lon_e_360)).load()
-    sub = normalize_grid(sub)
-
-    # Sum four 6-hr precipitation accumulations (in meters) -> mm per 6-hr step
-    tp_6hr_mm = (sub["total_precipitation_6hr"].clip(min=0.0) * 1000.0).astype("float32")
-    t2m_k = sub["2m_temperature"].astype("float32")
-
-    out_ds = xr.Dataset(
-        {"tp_6hr_mm": tp_6hr_mm, "t2m_k": t2m_k},
-        attrs={"source": "ERA5 1990-2019 6-hourly climatology (WeatherBench 2)"},
-    )
-    tmp_nc = cache_nc.with_suffix(".tmp.nc")
-    out_ds.to_netcdf(tmp_nc)
-    tmp_nc.replace(cache_nc)
-    _REGION_CLIMO_MEM[reg_key] = out_ds
-    return out_ds
-
-
 def compute_window_climatology_for_region(
     reg_key: str,
     run_dt: datetime,
@@ -277,27 +231,83 @@ def compute_window_climatology_for_region(
     target_grid_sub: xr.DataArray,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """
-    Compute exact valid-timestamp ERA5 climatological accumulated precip (mm)
-    and mean 2m temp (K) across (start_hr, end_hr], interpolated onto target_grid_sub.
+    Fetch only the ~5-6 dayofyear slices needed for (start_hr, end_hr] from
+    ERA5 1990-2019 6-hourly climatology (~3 seconds cold, cached per DOY on disk).
     """
-    climo = get_region_daily_climo_ds(reg_key)
-    max_doy = int(climo.dayofyear.max())
-    avail_hours = [int(h) for h in climo.hour.values]
+    lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
+    lon_w_360 = (lon_w - 1.0) % 360.0
+    lon_e_360 = (lon_e + 1.0) % 360.0
+    lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
 
     steps = list(range(start_hr + 6, end_hr + 1, 6))
-    p_slices = []
-    t_slices = []
-    for fxx in steps:
-        v_dt = run_dt + timedelta(hours=fxx)
-        doy = min(v_dt.timetuple().tm_yday, max_doy)
-        hr = min(avail_hours, key=lambda h: abs(h - v_dt.hour))
-        p_slices.append(climo["tp_6hr_mm"].sel(dayofyear=doy, hour=hr, drop=True))
-        t_slices.append(climo["t2m_k"].sel(dayofyear=doy, hour=hr, drop=True))
+    valid_dts = [run_dt + timedelta(hours=fxx) for fxx in steps]
+
+    # Check if full regional annual file already exists locally; otherwise cache per-DOY slices
+    annual_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
+    if annual_nc.exists():
+        if reg_key not in _REGION_CLIMO_MEM:
+            _REGION_CLIMO_MEM[reg_key] = xr.open_dataset(annual_nc).load()
+        climo = _REGION_CLIMO_MEM[reg_key]
+        max_doy = int(climo.dayofyear.max())
+        avail_hours = [int(h) for h in climo.hour.values]
+        p_slices, t_slices = [], []
+        for v_dt in valid_dts:
+            doy = min(v_dt.timetuple().tm_yday, max_doy)
+            hr = min(avail_hours, key=lambda h: abs(h - v_dt.hour))
+            p_slices.append(climo["tp_6hr_mm"].sel(dayofyear=doy, hour=hr, drop=True))
+            t_slices.append(climo["t2m_k"].sel(dayofyear=doy, hour=hr, drop=True))
+    else:
+        ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
+        max_doy = int(ds_rem.dayofyear.max())
+        avail_hours = [int(h) for h in ds_rem.hour.values]
+        needed_doys = sorted({min(v.timetuple().tm_yday, max_doy) for v in valid_dts})
+
+        doy_cache: dict[int, xr.Dataset] = {}
+        missing_doys = []
+        for doy in needed_doys:
+            doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
+            if doy_nc.exists():
+                doy_cache[doy] = xr.open_dataset(doy_nc).load()
+            else:
+                missing_doys.append(doy)
+
+        if missing_doys:
+            print(f"  [Climo] Streaming {len(missing_doys)} ERA5 climatology days for {reg_key}...", flush=True)
+            lat_vals = ds_rem.latitude.values
+            lat_slice = (
+                slice(lat_pad_n, lat_pad_s) if lat_vals[0] > lat_vals[-1] else slice(lat_pad_s, lat_pad_n)
+            )
+            sub = (
+                ds_rem.sel(
+                    dayofyear=missing_doys,
+                    latitude=lat_slice,
+                    longitude=slice(lon_w_360, lon_e_360),
+                )
+                .load()
+            )
+            sub = normalize_grid(sub)
+            for doy in missing_doys:
+                s_doy = sub.sel(dayofyear=doy, drop=True)
+                ds_one = xr.Dataset(
+                    {
+                        "tp_6hr_mm": (s_doy["total_precipitation_6hr"].clip(min=0.0) * 1000.0).astype("float32"),
+                        "t2m_k": s_doy["2m_temperature"].astype("float32"),
+                    }
+                )
+                doy_nc = CLIMO_CACHE_DIR / f"era5_climo_{reg_key}_doy{doy:03d}.nc"
+                ds_one.to_netcdf(doy_nc)
+                doy_cache[doy] = ds_one
+
+        p_slices, t_slices = [], []
+        for v_dt in valid_dts:
+            doy = min(v_dt.timetuple().tm_yday, max_doy)
+            hr = min(avail_hours, key=lambda h: abs(h - v_dt.hour))
+            p_slices.append(doy_cache[doy]["tp_6hr_mm"].sel(hour=hr, drop=True))
+            t_slices.append(doy_cache[doy]["t2m_k"].sel(hour=hr, drop=True))
 
     climo_p_mm = sum(p_slices)
     climo_t_k = xr.concat(t_slices, dim="step").mean(dim="step")
 
-    # Align identically to model sub-grid (handles both 0.25-deg and 0.50-deg GEFS)
     climo_p_aligned = climo_p_mm.interp(
         latitude=target_grid_sub.latitude, longitude=target_grid_sub.longitude, method="linear"
     )
@@ -426,7 +436,7 @@ def make_herbie(
             resolution="0p25",
             fxx=fxx,
             save_dir=HERBIE_SCRATCH,
-            priority=priority or ["google", "aws", "azure"],
+            priority=priority or ["google", "ecmwf", "azure", "aws"],
             verbose=False,
         )
     elif model == "ecmwf_ens":
@@ -437,7 +447,7 @@ def make_herbie(
             resolution="0p25",
             fxx=fxx,
             save_dir=HERBIE_SCRATCH,
-            priority=priority or ["google", "aws", "azure"],
+            priority=priority or ["google", "ecmwf", "azure", "aws"],
             verbose=False,
         )
     raise ValueError(f"Unsupported model: {model}")
@@ -452,16 +462,24 @@ def normalize_grid(ds: xr.Dataset) -> xr.Dataset:
 
 
 def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray:
-    """Download GRIB2 slice with 5-attempt exponential backoff + cloud mirror rotation."""
-    ec_rotations = [
-        ["google", "aws", "azure"],
-        ["aws", "azure", "google"],
-        ["azure", "google", "aws"],
+    """Download GRIB2 slice with single-mirror isolation on retry (bypasses AWS S3 503 loops)."""
+    import random
+    # Isolate individual mirrors on retries so an AWS HEAD=200 / GET=503 cannot keep winning selection
+    ec_single_mirrors = [
+        ["google"],
+        ["ecmwf"],
+        ["azure"],
+        ["aws"],
+        ["ecmwf", "google", "azure"],
+        ["google", "azure", "ecmwf"],
     ]
-    ncep_rotations = [
+    ncep_single_mirrors = [
+        ["aws"],
+        ["google"],
+        ["nomads"],
+        ["google", "nomads", "aws"],
         ["aws", "nomads", "google"],
-        ["google", "aws", "nomads"],
-        ["nomads", "aws", "google"],
+        ["nomads", "google", "aws"],
     ]
     last_err = None
 
@@ -471,9 +489,9 @@ def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray
                 h_curr = H
             else:
                 prio = (
-                    ec_rotations[attempt % len(ec_rotations)]
+                    ec_single_mirrors[(attempt - 1) % len(ec_single_mirrors)]
                     if H.model == "ifs"
-                    else ncep_rotations[attempt % len(ncep_rotations)]
+                    else ncep_single_mirrors[(attempt - 1) % len(ncep_single_mirrors)]
                 )
                 extra = {"resolution": "0p25"} if H.model == "ifs" else {}
                 if getattr(H, "member", None):
@@ -506,10 +524,11 @@ def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray
 
         except Exception as exc:
             last_err = exc
-            wait_s = min(8 * (2 ** attempt), 60)
+            wait_s = min(6 * (2 ** min(attempt, 3)), 45) + random.uniform(0.5, 3.5)
+            src_tag = getattr(h_curr, "model_src", "auto") if "h_curr" in locals() else "auto"
             print(
-                f"    [Retry {attempt + 1}/7] {H.model}:{H.product} f{H.fxx:03d} "
-                f"({exc.__class__.__name__}: {exc}) — retrying in {wait_s}s...",
+                f"    [Retry {attempt + 1}/7] {H.model}:{H.product} f{H.fxx:03d} via '{src_tag}' "
+                f"({exc.__class__.__name__}: {exc}) — switching mirror in {wait_s:.1f}s...",
                 flush=True,
             )
             time.sleep(wait_s)
@@ -637,7 +656,7 @@ def fetch_single_t2m_k(
 def get_window_mean_t2m_k(
     run_dt: datetime, model: str, start_hr: int, end_hr: int, gefs_product: str = "atmos.5"
 ) -> xr.DataArray:
-    workers = 3 if model == "ecmwf_ens" else 4
+    workers = 2 if model == "ecmwf_ens" else 4
     steps = list(range(start_hr + 6, end_hr + 1, 6))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         arrays = list(pool.map(lambda h: fetch_single_t2m_k(run_dt, model, h, gefs_product), steps))
