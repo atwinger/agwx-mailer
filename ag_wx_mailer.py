@@ -16,29 +16,40 @@ from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 
 import cfgrib
+import gcsfs
 import numpy as np
 import xarray as xr
 import shapely
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+from matplotlib.colors import LinearSegmentedColormap, Normalize, TwoSlopeNorm
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
 import cartopy.io.shapereader as shpreader
 from herbie import Herbie
 
 # ---------------------------------------------------------------------------
-# Quick Seasonal Toggle (Flip to True in spring for U.S. planting/growing season)
+# Quick Seasonal Toggles
 # ---------------------------------------------------------------------------
 ENABLE_US_REGION = False
+ENABLE_ABSOLUTE_MAPS = True
+ENABLE_ANOMALY_MAPS = True
+
+# Public Google Cloud ERA5 30-year (1990-2019) 6-hourly 0.25-deg climatology
+WB2_ERA5_CLIMO_URI = (
+    "gs://weatherbench2/datasets/era5-hourly-climatology/1990-2019_6h_1440x721.zarr"
+)
 
 # ---------------------------------------------------------------------------
-# Thread Lock, Scratch Cache, Metadata & Soybean Production Weights
+# Thread Lock, Scratch Caches, Metadata & Soybean Production Weights
 # ---------------------------------------------------------------------------
 _CFGRIB_LOCK = threading.Lock()
 HERBIE_SCRATCH = os.path.join(tempfile.gettempdir(), "agwx_herbie_cache")
 os.makedirs(HERBIE_SCRATCH, exist_ok=True)
+
+CLIMO_CACHE_DIR = Path.home() / ".cache" / "agwx_climo"
+CLIMO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 MODEL_META = {
     "gfs": {"label": "GFS Det (0.25°)", "is_ens": False},
@@ -47,12 +58,12 @@ MODEL_META = {
     "ecmwf_ens": {"label": "ECMWF ENS 51-Member Mean (0.25°)", "is_ens": True},
 }
 
-# South America weights represent combined BR+AR soybean production shares
-# (~78% Brazil / ~22% Argentina baseline, covering ~85% of BR and ~94% of AR output)
 REGIONS = {
     "US_Corn_Soy": {
         "title": "U.S. Soybean Belt",
         "extent": [-104.0, -80.0, 33.0, 49.0],
+        "temp_abs_range_f": (35.0, 95.0),
+        "temp_abs_range_c": (2.0, 35.0),
         "rollup_label": "U.S. 5-State Core",
         "country_rollups": [],
         "jurisdictions": [
@@ -66,13 +77,14 @@ REGIONS = {
     "SA_Corn_Soy": {
         "title": "South America Soybean Belt (Brazil & Argentina — >85% National Coverage)",
         "extent": [-68.0, -41.0, -39.5, -8.0],
+        "temp_abs_range_f": (50.0, 100.0),
+        "temp_abs_range_c": (10.0, 38.0),
         "rollup_label": "SA 12-State/Prov Combined",
         "country_rollups": [
             ("BR", "Brazil 7-State (~85% of BR Soy)"),
             ("AR", "Argentina 5-Prov (~94% of AR Soy)"),
         ],
         "jurisdictions": [
-            # Brazil top 7 soybean states (~85% of CONAB national output)
             {"code": "MT (BR)", "name": "Mato Grosso", "iso_a2": "BR", "soy": 0.256},
             {"code": "PR (BR)", "name": "Parana", "iso_a2": "BR", "soy": 0.128},
             {"code": "RS (BR)", "name": "Rio Grande do Sul", "iso_a2": "BR", "soy": 0.119},
@@ -80,7 +92,6 @@ REGIONS = {
             {"code": "MS (BR)", "name": "Mato Grosso do Sul", "iso_a2": "BR", "soy": 0.082},
             {"code": "MG (BR)", "name": "Minas Gerais", "iso_a2": "BR", "soy": 0.046},
             {"code": "BA (BR)", "name": "Bahia", "iso_a2": "BR", "soy": 0.046},
-            # Argentina top 5 soybean provinces (~94% of national output)
             {"code": "BA (AR)", "name": "Buenos Aires", "iso_a2": "AR", "soy": 0.073},
             {"code": "CBA (AR)", "name": "Cordoba", "iso_a2": "AR", "soy": 0.066},
             {"code": "SF (AR)", "name": "Santa Fe", "iso_a2": "AR", "soy": 0.056},
@@ -90,19 +101,34 @@ REGIONS = {
     },
 }
 
-CMAP_PRECIP = LinearSegmentedColormap.from_list(
-    "precip_ror",
+# Diverging colormaps (Run-over-Run & Anomaly)
+CMAP_PRECIP_DIV = LinearSegmentedColormap.from_list(
+    "precip_div",
     ["#7f0000", "#d73027", "#fdae61", "#ffffff", "#a6d96a", "#1a9850", "#00441b"],
     N=256,
 )
-CMAP_TEMP = LinearSegmentedColormap.from_list(
-    "temp_ror",
+CMAP_TEMP_DIV = LinearSegmentedColormap.from_list(
+    "temp_div",
     ["#053061", "#2166ac", "#67a9cf", "#ffffff", "#ef8a62", "#b2182b", "#67001f"],
+    N=256,
+)
+
+# Sequential colormaps (Absolute Forecast)
+CMAP_PRECIP_ABS = LinearSegmentedColormap.from_list(
+    "precip_abs",
+    ["#ffffff", "#edf8e9", "#a1d99b", "#31a354", "#1d91c0", "#225ea8", "#54278f"],
+    N=256,
+)
+CMAP_TEMP_ABS = LinearSegmentedColormap.from_list(
+    "temp_abs",
+    ["#2c7bb6", "#abd9e9", "#ffffbf", "#fdae61", "#d7191c", "#7f0000"],
     N=256,
 )
 
 _ADMIN1_GEOMS: dict[tuple[str, str], object] = {}
 _GRID_MASK_CACHE: dict[tuple, np.ndarray] = {}
+_REMOTE_CLIMO_DS: xr.Dataset | None = None
+_REGION_CLIMO_MEM: dict[str, xr.Dataset] = {}
 
 
 def get_active_region_keys(cfg: dict) -> list[str]:
@@ -138,7 +164,6 @@ def load_admin1_geometries() -> dict[tuple[str, str], object]:
         if iso not in ("US", "BR", "AR"):
             continue
         iso_sub = (rec.attributes.get("iso_3166_2") or "").strip().upper()
-        # AR-C is Ciudad Autonoma de Buenos Aires; AR-B is Buenos Aires Province
         if iso_sub == "AR-C":
             continue
         geom = rec.geometry
@@ -146,30 +171,8 @@ def load_admin1_geometries() -> dict[tuple[str, str], object]:
             raw = rec.attributes.get(field)
             if raw:
                 key = (iso, _strip_accents(str(raw)))
-                # If two records ever share a normalized name, keep the larger province polygon
                 if key not in _ADMIN1_GEOMS or geom.area > _ADMIN1_GEOMS[key].area:
                     _ADMIN1_GEOMS[key] = geom
-    return _ADMIN1_GEOMS
-
-    shp_path = shpreader.natural_earth(
-        resolution="10m", category="cultural", name="admin_1_states_provinces"
-    )
-    reader = shpreader.Reader(shp_path)
-    for rec in reader.records():
-        iso = (rec.attributes.get("iso_a2") or "").strip().upper()
-        if iso not in ("US", "BR", "AR"):
-            continue
-        type_en = _strip_accents(str(rec.attributes.get("type_en") or ""))
-        for field in ("name", "name_en", "gn_name"):
-            raw = rec.attributes.get(field)
-            if raw:
-                key = (iso, _strip_accents(str(raw)))
-                # Skip Autonomous City of Buenos Aires so Province of Buenos Aires is kept
-                if key == ("AR", "buenos aires") and (
-                    "city" in type_en or "autonomous" in type_en or "federal" in type_en
-                ):
-                    continue
-                _ADMIN1_GEOMS[key] = rec.geometry
     return _ADMIN1_GEOMS
 
 
@@ -208,12 +211,115 @@ def get_jurisdiction_weights_2d(da: xr.DataArray, iso_a2: str, name: str) -> np.
     return norm_weights
 
 
+# ---------------------------------------------------------------------------
+# ERA5 30-Year (1990-2019) 6-Hourly Climatology Loader & Cache
+# ---------------------------------------------------------------------------
+def _open_remote_wb2_climo() -> xr.Dataset:
+    global _REMOTE_CLIMO_DS
+    if _REMOTE_CLIMO_DS is None:
+        fs = gcsfs.GCSFileSystem(token="anon")
+        store = fs.get_mapper(WB2_ERA5_CLIMO_URI)
+        _REMOTE_CLIMO_DS = xr.open_zarr(store, consolidated=True)
+    return _REMOTE_CLIMO_DS
+
+
+def get_region_daily_climo_ds(reg_key: str) -> xr.Dataset:
+    """
+    Return a regional (dayofyear=366, latitude, longitude) dataset containing:
+      - tp_daily_mm: 24-hour climatological total precipitation (mm/day)
+      - t2m_by_hour_k: (hour=[0,6,12,18], dayofyear=366, lat, lon) 2m temperature (K)
+    Cached locally to ~/.cache/agwx_climo so repeat model runs need zero network I/O.
+    """
+    if reg_key in _REGION_CLIMO_MEM:
+        return _REGION_CLIMO_MEM[reg_key]
+
+    cache_nc = CLIMO_CACHE_DIR / f"era5_1990_2019_climo_v1_{reg_key}.nc"
+    if cache_nc.exists():
+        ds_cached = xr.open_dataset(cache_nc).load()
+        _REGION_CLIMO_MEM[reg_key] = ds_cached
+        return ds_cached
+
+    print(f"  [Climo] Building cached ERA5 1990-2019 climatology slice for {reg_key}...", flush=True)
+    lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
+    # Convert negative West longitudes (-104..-41) to 0..360 for WeatherBench 2 ERA5 grid
+    lon_w_360 = (lon_w - 1.0) % 360.0
+    lon_e_360 = (lon_e + 1.0) % 360.0
+    lat_pad_s, lat_pad_n = lat_s - 1.0, lat_n + 1.0
+
+    ds_rem = _open_remote_wb2_climo()[["2m_temperature", "total_precipitation_6hr"]]
+    lat_vals = ds_rem.latitude.values
+    lat_slice = (
+        slice(lat_pad_n, lat_pad_s) if lat_vals[0] > lat_vals[-1] else slice(lat_pad_s, lat_pad_n)
+    )
+    sub = ds_rem.sel(latitude=lat_slice, longitude=slice(lon_w_360, lon_e_360)).load()
+    sub = normalize_grid(sub)
+
+    # Sum four 6-hr precipitation accumulations (in meters) -> mm per 6-hr step
+    tp_6hr_mm = (sub["total_precipitation_6hr"].clip(min=0.0) * 1000.0).astype("float32")
+    t2m_k = sub["2m_temperature"].astype("float32")
+
+    out_ds = xr.Dataset(
+        {"tp_6hr_mm": tp_6hr_mm, "t2m_k": t2m_k},
+        attrs={"source": "ERA5 1990-2019 6-hourly climatology (WeatherBench 2)"},
+    )
+    tmp_nc = cache_nc.with_suffix(".tmp.nc")
+    out_ds.to_netcdf(tmp_nc)
+    tmp_nc.replace(cache_nc)
+    _REGION_CLIMO_MEM[reg_key] = out_ds
+    return out_ds
+
+
+def compute_window_climatology_for_region(
+    reg_key: str,
+    run_dt: datetime,
+    start_hr: int,
+    end_hr: int,
+    target_grid_sub: xr.DataArray,
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """
+    Compute exact valid-timestamp ERA5 climatological accumulated precip (mm)
+    and mean 2m temp (K) across (start_hr, end_hr], interpolated onto target_grid_sub.
+    """
+    climo = get_region_daily_climo_ds(reg_key)
+    max_doy = int(climo.dayofyear.max())
+    avail_hours = [int(h) for h in climo.hour.values]
+
+    steps = list(range(start_hr + 6, end_hr + 1, 6))
+    p_slices = []
+    t_slices = []
+    for fxx in steps:
+        v_dt = run_dt + timedelta(hours=fxx)
+        doy = min(v_dt.timetuple().tm_yday, max_doy)
+        hr = min(avail_hours, key=lambda h: abs(h - v_dt.hour))
+        p_slices.append(climo["tp_6hr_mm"].sel(dayofyear=doy, hour=hr, drop=True))
+        t_slices.append(climo["t2m_k"].sel(dayofyear=doy, hour=hr, drop=True))
+
+    climo_p_mm = sum(p_slices)
+    climo_t_k = xr.concat(t_slices, dim="step").mean(dim="step")
+
+    # Align identically to model sub-grid (handles both 0.25-deg and 0.50-deg GEFS)
+    climo_p_aligned = climo_p_mm.interp(
+        latitude=target_grid_sub.latitude, longitude=target_grid_sub.longitude, method="linear"
+    )
+    climo_t_aligned = climo_t_k.interp(
+        latitude=target_grid_sub.latitude, longitude=target_grid_sub.longitude, method="linear"
+    )
+    return climo_p_aligned, climo_t_aligned
+
+
+def subset_region(da: xr.DataArray, reg_key: str) -> xr.DataArray:
+    lon_w, lon_e, lat_s, lat_n = REGIONS[reg_key]["extent"]
+    return da.sel(longitude=slice(lon_w, lon_e), latitude=slice(lat_s, lat_n))
+
+
 def compute_region_table_stats(
     reg_key: str,
-    new_p: xr.DataArray,
-    delta_p: xr.DataArray,
-    new_t: xr.DataArray,
-    delta_t: xr.DataArray,
+    new_p_sub: xr.DataArray,
+    anom_p_sub: xr.DataArray | None,
+    delta_p_sub: xr.DataArray,
+    new_t_sub: xr.DataArray,
+    anom_t_sub: xr.DataArray | None,
+    delta_t_sub: xr.DataArray,
     cfg: dict,
 ) -> dict:
     reg = REGIONS[reg_key]
@@ -225,9 +331,11 @@ def compute_region_table_stats(
         norm_name = _strip_accents(jur["name"])
         ov = norm_overrides.get(norm_name, {})
         s_w = float(ov.get("soy", jur["soy"]))
-        w2d = get_jurisdiction_weights_2d(new_p, jur["iso_a2"], jur["name"])
+        w2d = get_jurisdiction_weights_2d(new_p_sub, jur["iso_a2"], jur["name"])
 
-        def _wmean(arr: xr.DataArray) -> float:
+        def _wmean(arr: xr.DataArray | None) -> float:
+            if arr is None:
+                return 0.0
             vals = np.nan_to_num(arr.values, nan=0.0)
             return float(np.sum(vals * w2d))
 
@@ -237,10 +345,12 @@ def compute_region_table_stats(
                 "iso_a2": jur["iso_a2"],
                 "display_name": jur["name"],
                 "soy_raw": s_w,
-                "new_p": _wmean(new_p),
-                "delta_p": _wmean(delta_p),
-                "new_t": _wmean(new_t),
-                "delta_t": _wmean(delta_t),
+                "new_p": _wmean(new_p_sub),
+                "anom_p": _wmean(anom_p_sub),
+                "delta_p": _wmean(delta_p_sub),
+                "new_t": _wmean(new_t_sub),
+                "anom_t": _wmean(anom_t_sub),
+                "delta_t": _wmean(delta_t_sub),
             }
         )
 
@@ -253,8 +363,10 @@ def compute_region_table_stats(
         return {
             "share": sub_tot,
             "new_p": sum(r["new_p"] * (r["soy_w"] / sub_tot) for r in subset_rows),
+            "anom_p": sum(r["anom_p"] * (r["soy_w"] / sub_tot) for r in subset_rows),
             "delta_p": sum(r["delta_p"] * (r["soy_w"] / sub_tot) for r in subset_rows),
             "new_t": sum(r["new_t"] * (r["soy_w"] / sub_tot) for r in subset_rows),
+            "anom_t": sum(r["anom_t"] * (r["soy_w"] / sub_tot) for r in subset_rows),
             "delta_t": sum(r["delta_t"] * (r["soy_w"] / sub_tot) for r in subset_rows),
         }
 
@@ -266,6 +378,7 @@ def compute_region_table_stats(
 
     return {
         "rollup_label": reg["rollup_label"],
+        "has_anom": anom_p_sub is not None,
         "rows": rows,
         "country_summaries": country_summaries,
         "soy_weighted": _subset_rollup(rows),
@@ -396,7 +509,8 @@ def download_and_read_var(H: Herbie, search: str, var_name: str) -> xr.DataArray
             wait_s = min(8 * (2 ** attempt), 60)
             print(
                 f"    [Retry {attempt + 1}/5] {H.model}:{H.product} f{H.fxx:03d} "
-                f"({exc.__class__.__name__}: {exc}) — retrying in {wait_s}s..."
+                f"({exc.__class__.__name__}: {exc}) — retrying in {wait_s}s...",
+                flush=True,
             )
             time.sleep(wait_s)
 
@@ -525,51 +639,66 @@ def get_window_mean_t2m_k(
 
 
 # ---------------------------------------------------------------------------
-# Map Rendering & Soybean-Only HTML Summary Table
+# Unified Map Renderer (Absolute, Anomaly, and Run-over-Run Delta)
 # ---------------------------------------------------------------------------
-def render_delta_map(
-    delta: xr.DataArray,
+def render_weather_map(
+    sub_da: xr.DataArray,
     region_key: str,
     header_line1: str,
     header_line2: str,
     cmap,
+    vmin: float,
     vmax: float,
     cbar_label: str,
+    diverging: bool = True,
+    cbar_extend: str = "both",
 ) -> bytes:
     reg = REGIONS[region_key]
     lon_w, lon_e, lat_s, lat_n = reg["extent"]
-    sub = delta.sel(longitude=slice(lon_w, lon_e), latitude=slice(lat_s, lat_n))
 
     figsize = (10.0, 7.2) if region_key == "US_Corn_Soy" else (9.2, 9.2)
-    fig = plt.figure(figsize=figsize, dpi=160)
+    fig = plt.figure(figsize=figsize, dpi=155)
     ax = plt.axes(projection=ccrs.PlateCarree())
     ax.set_extent([lon_w, lon_e, lat_s, lat_n], crs=ccrs.PlateCarree())
 
     ax.add_feature(cfeature.OCEAN.with_scale("50m"), facecolor="#eef3f7")
     ax.add_feature(cfeature.LAND.with_scale("50m"), facecolor="#ffffff")
-    ax.add_feature(cfeature.COASTLINE.with_scale("50m"), linewidth=0.8, edgecolor="#333333")
-    ax.add_feature(cfeature.BORDERS.with_scale("50m"), linewidth=0.9, edgecolor="#222222")
-    states = cfeature.NaturalEarthFeature(
-        category="cultural",
-        name="admin_1_states_provinces_lines",
-        scale="50m",
-        facecolor="none",
-    )
-    ax.add_feature(states, linewidth=0.55, edgecolor="#555555")
 
-    norm = TwoSlopeNorm(vmin=-vmax, vcenter=0.0, vmax=vmax)
+    norm = (
+        TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+        if diverging
+        else Normalize(vmin=vmin, vmax=vmax)
+    )
     mesh = ax.pcolormesh(
-        sub.longitude,
-        sub.latitude,
-        sub.values,
+        sub_da.longitude,
+        sub_da.latitude,
+        sub_da.values,
         cmap=cmap,
         norm=norm,
         shading="auto",
         transform=ccrs.PlateCarree(),
     )
 
+    # Re-mask ocean over gridded model fields on sequential maps for crisp coastlines
+    ax.add_feature(
+        cfeature.OCEAN.with_scale("50m"), facecolor="#eef3f7", zorder=2
+    )
+    ax.add_feature(
+        cfeature.COASTLINE.with_scale("50m"), linewidth=0.8, edgecolor="#333333", zorder=3
+    )
+    ax.add_feature(
+        cfeature.BORDERS.with_scale("50m"), linewidth=0.9, edgecolor="#222222", zorder=3
+    )
+    states = cfeature.NaturalEarthFeature(
+        category="cultural",
+        name="admin_1_states_provinces_lines",
+        scale="50m",
+        facecolor="none",
+    )
+    ax.add_feature(states, linewidth=0.55, edgecolor="#555555", zorder=3)
+
     cbar = plt.colorbar(
-        mesh, ax=ax, orientation="horizontal", pad=0.035, fraction=0.046, extend="both"
+        mesh, ax=ax, orientation="horizontal", pad=0.035, fraction=0.046, extend=cbar_extend
     )
     cbar.set_label(cbar_label, fontsize=9.5, fontweight="bold")
     cbar.ax.tick_params(labelsize=9)
@@ -590,7 +719,7 @@ def render_delta_map(
         1.018,
         header_line2,
         transform=ax.transAxes,
-        fontsize=9.5,
+        fontsize=9.3,
         color="#4a5568",
         va="bottom",
         ha="left",
@@ -603,9 +732,9 @@ def render_delta_map(
     return buf.read()
 
 
-def _precip_cell_style(val: float, p_unit: str) -> str:
+def _precip_cell_style(val: float, p_unit: str, heavy_in: float = 0.35) -> str:
     thresh = 0.05 if p_unit == "in" else 1.25
-    heavy = 0.35 if p_unit == "in" else 9.0
+    heavy = heavy_in if p_unit == "in" else heavy_in * 25.4
     if val >= heavy:
         return "background:#d9f2e1;color:#0b5d2a;font-weight:bold;"
     if val >= thresh:
@@ -617,9 +746,9 @@ def _precip_cell_style(val: float, p_unit: str) -> str:
     return "color:#555555;"
 
 
-def _temp_cell_style(val: float, t_unit: str) -> str:
+def _temp_cell_style(val: float, t_unit: str, heavy_f: float = 2.0) -> str:
     thresh = 0.4 if t_unit == "F" else 0.22
-    heavy = 2.0 if t_unit == "F" else 1.1
+    heavy = heavy_f if t_unit == "F" else heavy_f / 1.8
     if val >= heavy:
         return "background:#fadbd8;color:#922b21;font-weight:bold;"
     if val >= thresh:
@@ -634,70 +763,73 @@ def _temp_cell_style(val: float, t_unit: str) -> str:
 def build_region_table_html(stats: dict, p_unit: str, t_unit: str) -> str:
     p_fmt = ".2f" if p_unit == "in" else ".1f"
     t_sym = "°F" if t_unit == "F" else "°C"
+    has_anom = stats.get("has_anom", False)
 
     th_style = (
-        "padding:6px 8px;border:1px solid #cfd8dc;background:#263238;color:#ffffff;"
-        "font-size:12px;text-align:right;"
+        "padding:6px 7px;border:1px solid #cfd8dc;background:#263238;color:#ffffff;"
+        "font-size:11.5px;text-align:right;"
     )
-    td_base = "padding:6px 8px;border:1px solid #dfe4e8;font-size:12.5px;text-align:right;"
+    td_base = "padding:6px 7px;border:1px solid #dfe4e8;font-size:12px;text-align:right;"
 
     parts = [
-        "<table style='border-collapse:collapse;width:100%;font-family:Arial,sans-serif;margin:4px 0 14px;'>",
+        "<table style='border-collapse:collapse;width:100%;font-family:Arial,sans-serif;margin:6px 0 14px;'>",
         "<thead><tr>",
         f"<th style='{th_style}text-align:left;'>State / Province</th>",
         f"<th style='{th_style}'>Soy Wt</th>",
-        f"<th style='{th_style}'>Forecast Precip ({p_unit})</th>",
-        f"<th style='{th_style}'>Precip &Delta; ({p_unit})</th>",
-        f"<th style='{th_style}'>Mean 2m Temp ({t_sym})</th>",
-        f"<th style='{th_style}'>Temp &Delta; ({t_sym})</th>",
-        "</tr></thead><tbody>",
+        f"<th style='{th_style}'>Fcst Precip ({p_unit})</th>",
     ]
+    if has_anom:
+        parts.append(f"<th style='{th_style}'>Precip Anom ({p_unit})</th>")
+    parts.extend(
+        [
+            f"<th style='{th_style}'>Precip 12h &Delta; ({p_unit})</th>",
+            f"<th style='{th_style}'>Mean 2m Temp ({t_sym})</th>",
+        ]
+    )
+    if has_anom:
+        parts.append(f"<th style='{th_style}'>Temp Anom ({t_sym})</th>")
+    parts.append(f"<th style='{th_style}'>Temp 12h &Delta; ({t_sym})</th></tr></thead><tbody>")
+
+    def _emit_row(label: str, soy_share: float, d: dict, row_bg: str = "", top_bdr: str = "", bold_name: bool = True) -> str:
+        pa_sty = _precip_cell_style(d["anom_p"], p_unit, heavy_in=0.60)
+        pd_sty = _precip_cell_style(d["delta_p"], p_unit, heavy_in=0.35)
+        ta_sty = _temp_cell_style(d["anom_t"], t_unit, heavy_f=3.0)
+        td_sty = _temp_cell_style(d["delta_t"], t_unit, heavy_f=2.0)
+        name_wt = "font-weight:600;" if bold_name else ""
+        cells = [
+            f"<tr style='{row_bg}'>",
+            f"<td style='{td_base}{row_bg}text-align:left;{name_wt}'>{label}</td>",
+            f"<td style='{td_base}{row_bg}color:#555;'>{soy_share*100:.1f}%</td>",
+            f"<td style='{td_base}{row_bg}'>{d['new_p']:{p_fmt}}</td>",
+        ]
+        if has_anom:
+            cells.append(f"<td style='{td_base}{top_bdr}{pa_sty}'>{d['anom_p']:+{p_fmt}}</td>")
+        cells.extend(
+            [
+                f"<td style='{td_base}{top_bdr}{pd_sty}'>{d['delta_p']:+{p_fmt}}</td>",
+                f"<td style='{td_base}{row_bg}'>{d['new_t']:.1f}</td>",
+            ]
+        )
+        if has_anom:
+            cells.append(f"<td style='{td_base}{top_bdr}{ta_sty}'>{d['anom_t']:+.1f}</td>")
+        cells.append(f"<td style='{td_base}{top_bdr}{td_sty}'>{d['delta_t']:+.1f}</td></tr>")
+        return "".join(cells)
 
     for r in stats["rows"]:
-        p_sty = _precip_cell_style(r["delta_p"], p_unit)
-        t_sty = _temp_cell_style(r["delta_t"], t_unit)
-        parts.append(
-            "<tr>"
-            f"<td style='{td_base}text-align:left;font-weight:600;'>{r['display_name']} ({r['code']})</td>"
-            f"<td style='{td_base}color:#666;'>{r['soy_w']*100:.1f}%</td>"
-            f"<td style='{td_base}'>{r['new_p']:{p_fmt}}</td>"
-            f"<td style='{td_base}{p_sty}'>{r['delta_p']:+{p_fmt}}</td>"
-            f"<td style='{td_base}'>{r['new_t']:.1f}</td>"
-            f"<td style='{td_base}{t_sty}'>{r['delta_t']:+.1f}</td>"
-            "</tr>"
-        )
+        parts.append(_emit_row(f"{r['display_name']} ({r['code']})", r["soy_w"], r))
 
-    # Optional sub-regional country rollups (Brazil 7-State & Argentina 5-Province)
     for c_idx, (c_label, c_agg) in enumerate(stats.get("country_summaries", [])):
-        p_sty = _precip_cell_style(c_agg["delta_p"], p_unit)
-        t_sty = _temp_cell_style(c_agg["delta_t"], t_unit)
         top_bdr = "border-top:2px solid #90a4ae;" if c_idx == 0 else ""
         sub_bg = f"background:#f8fafc;font-weight:600;{top_bdr}"
         parts.append(
-            f"<tr style='{sub_bg}'>"
-            f"<td style='{td_base}{sub_bg}text-align:left;'>{c_label} — Soy-Weighted Avg</td>"
-            f"<td style='{td_base}{sub_bg}color:#555;'>{c_agg['share']*100:.1f}%</td>"
-            f"<td style='{td_base}{sub_bg}'>{c_agg['new_p']:{p_fmt}}</td>"
-            f"<td style='{td_base}{top_bdr}{p_sty}'>{c_agg['delta_p']:+{p_fmt}}</td>"
-            f"<td style='{td_base}{sub_bg}'>{c_agg['new_t']:.1f}</td>"
-            f"<td style='{td_base}{top_bdr}{t_sty}'>{c_agg['delta_t']:+.1f}</td>"
-            "</tr>"
+            _emit_row(f"{c_label} — Soy-Weighted Avg", c_agg["share"], c_agg, sub_bg, top_bdr)
         )
 
-    # Combined regional soybean-weighted rollup
     agg = stats["soy_weighted"]
-    p_sty = _precip_cell_style(agg["delta_p"], p_unit)
-    t_sty = _temp_cell_style(agg["delta_t"], t_unit)
-    row_bg = "background:#eef2f6;font-weight:bold;border-top:2px solid #607d8b;"
+    top_bdr = "border-top:2px solid #607d8b;"
+    row_bg = f"background:#eef2f6;font-weight:bold;{top_bdr}"
     parts.append(
-        f"<tr style='{row_bg}'>"
-        f"<td style='{td_base}{row_bg}text-align:left;'>{stats['rollup_label']} — Soy-Weighted Avg</td>"
-        f"<td style='{td_base}{row_bg}color:#333;'>100.0%</td>"
-        f"<td style='{td_base}{row_bg}'>{agg['new_p']:{p_fmt}}</td>"
-        f"<td style='{td_base}border-top:2px solid #607d8b;{p_sty}'>{agg['delta_p']:+{p_fmt}}</td>"
-        f"<td style='{td_base}{row_bg}'>{agg['new_t']:.1f}</td>"
-        f"<td style='{td_base}border-top:2px solid #607d8b;{t_sty}'>{agg['delta_t']:+.1f}</td>"
-        "</tr>"
+        _emit_row(f"{stats['rollup_label']} — Soy-Weighted Avg", 1.0, agg, row_bg, top_bdr)
     )
 
     parts.append("</tbody></table>")
@@ -711,6 +843,7 @@ def send_batch_email(
     batch_label: str,
     valid_str: str,
     active_regions: list[str],
+    map_rows_by_region: dict[str, list[tuple[str, str, str]]],
     images: dict[str, bytes],
     table_html_by_region: dict[str, str],
 ) -> None:
@@ -734,14 +867,20 @@ def send_batch_email(
 
     for reg_key in active_regions:
         reg_meta = REGIONS[reg_key]
-        p_cid, t_cid = f"{reg_key}_precip", f"{reg_key}_temp"
         html_sections.append(
-            f"<tr><td colspan='2' style='font-family:Arial,sans-serif;padding:12px 4px 4px;'>"
+            f"<tr><td colspan='2' style='font-family:Arial,sans-serif;padding:12px 4px 2px;'>"
             f"<h3 style='margin-bottom:4px;'>{reg_meta['title']}</h3></td></tr>"
-            f"<tr>"
-            f"<td style='padding:4px;width:50%;'><img src='cid:{p_cid}' style='width:100%;border:1px solid #ddd;'/></td>"
-            f"<td style='padding:4px;width:50%;'><img src='cid:{t_cid}' style='width:100%;border:1px solid #ddd;'/></td>"
-            f"</tr>"
+        )
+        for sec_heading, p_cid, t_cid in map_rows_by_region[reg_key]:
+            html_sections.append(
+                f"<tr><td colspan='2' style='font-family:Arial,sans-serif;padding:8px 6px 2px;"
+                f"font-size:13px;font-weight:bold;color:#263238;'>{sec_heading}</td></tr>"
+                f"<tr>"
+                f"<td style='padding:4px;width:50%;'><img src='cid:{p_cid}' style='width:100%;border:1px solid #ddd;'/></td>"
+                f"<td style='padding:4px;width:50%;'><img src='cid:{t_cid}' style='width:100%;border:1px solid #ddd;'/></td>"
+                f"</tr>"
+            )
+        html_sections.append(
             f"<tr><td colspan='2' style='padding:4px;'>{table_html_by_region[reg_key]}</td></tr>"
         )
 
@@ -749,7 +888,8 @@ def send_batch_email(
         "</table>"
         "<p style='font-family:Arial,sans-serif;font-size:11px;color:#777;'>"
         "Note: State/province values are cosine-latitude area-weighted across all grid nodes inside each "
-        "Admin-1 boundary. Rollups reflect normalized soybean production weights across covered states/provinces.</p>"
+        "Admin-1 boundary. Anomalies are departures from ERA5 30-year (1990–2019) 6-hourly climatology "
+        "matched to exact valid timestamps. Rollups reflect normalized soybean production weights.</p>"
     )
     msg.attach(MIMEText("".join(html_sections), "html"))
 
@@ -768,7 +908,7 @@ def send_batch_email(
 
 
 # ---------------------------------------------------------------------------
-# Main Pipeline Runner (Streams Each 5-Day Batch Immediately Upon Completion)
+# Main Pipeline Runner
 # ---------------------------------------------------------------------------
 def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     prev_dt = run_dt - timedelta(hours=12)
@@ -778,19 +918,36 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
     is_ens = MODEL_META[model]["is_ens"]
     active_regions = get_active_region_keys(cfg)
 
+    show_abs = st.get("enable_absolute_maps", ENABLE_ABSOLUTE_MAPS)
+    show_anom = st.get("enable_anomaly_maps", ENABLE_ANOMALY_MAPS)
+
     if p_unit == "in":
-        p_vmax = st.get("ens_precip_vmax", 1.25) if is_ens else st.get("det_precip_vmax", 2.0)
-        p_label = "Precip Change Run-over-Run (inches | Red = Drier, Green = Wetter)"
+        p_ror_vmax = st.get("ens_precip_vmax", 1.25) if is_ens else st.get("det_precip_vmax", 2.0)
+        p_abs_vmax = st.get("abs_precip_vmax", 6.0)
+        p_anom_vmax = st.get("anom_precip_vmax", 3.0)
+        p_ror_lbl = "Precip Change Run-over-Run (inches | Red = Drier, Green = Wetter)"
+        p_abs_lbl = "Forecast Total Precipitation (inches)"
+        p_anom_lbl = "Precip Anomaly vs. ERA5 30-Yr Normal (inches | Red = Drier, Green = Wetter)"
     else:
-        p_vmax = 30.0 if is_ens else 50.0
-        p_label = "Precip Change Run-over-Run (mm | Red = Drier, Green = Wetter)"
+        p_ror_vmax = 30.0 if is_ens else 50.0
+        p_abs_vmax = 150.0
+        p_anom_vmax = 75.0
+        p_ror_lbl = "Precip Change Run-over-Run (mm | Red = Drier, Green = Wetter)"
+        p_abs_lbl = "Forecast Total Precipitation (mm)"
+        p_anom_lbl = "Precip Anomaly vs. ERA5 30-Yr Normal (mm | Red = Drier, Green = Wetter)"
 
     if t_unit == "F":
-        t_vmax = st.get("ens_temp_vmax", 6.0) if is_ens else st.get("det_temp_vmax", 10.0)
-        t_label = "Mean 2m Temp Change Run-over-Run (°F | Blue = Colder, Red = Hotter)"
+        t_ror_vmax = st.get("ens_temp_vmax", 6.0) if is_ens else st.get("det_temp_vmax", 10.0)
+        t_anom_vmax = st.get("ens_anom_temp_vmax", 8.0) if is_ens else st.get("det_anom_temp_vmax", 10.0)
+        t_ror_lbl = "Mean 2m Temp Change Run-over-Run (°F | Blue = Colder, Red = Hotter)"
+        t_abs_lbl = "Forecast Mean 2m Temperature (°F)"
+        t_anom_lbl = "Mean 2m Temp Anomaly vs. ERA5 30-Yr Normal (°F | Blue = Cooler, Red = Hotter)"
     else:
-        t_vmax = 3.5 if is_ens else 6.0
-        t_label = "Mean 2m Temp Change Run-over-Run (°C | Blue = Colder, Red = Hotter)"
+        t_ror_vmax = 3.5 if is_ens else 6.0
+        t_anom_vmax = 4.5 if is_ens else 6.0
+        t_ror_lbl = "Mean 2m Temp Change Run-over-Run (°C | Blue = Colder, Red = Hotter)"
+        t_abs_lbl = "Forecast Mean 2m Temperature (°C)"
+        t_anom_lbl = "Mean 2m Temp Anomaly vs. ERA5 30-Yr Normal (°C | Blue = Cooler, Red = Hotter)"
 
     is_ec = model in ("ecmwf", "ecmwf_ens")
     b3_new_end = 348 if is_ec else 360
@@ -815,24 +972,12 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
             gefs_product=gefs_prod,
         )
 
-        print(f"  -> Downloading & computing {label} precipitation and 2m temperature deltas...", flush=True)
+        print(f"  -> Downloading & computing {label} forecast, anomaly, and 12h delta...", flush=True)
         new_p_mm = get_window_precip_mm(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
         prev_p_mm = get_window_precip_mm(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
-        if p_unit == "in":
-            new_p_disp = new_p_mm / 25.4
-            delta_p = (new_p_mm - prev_p_mm) / 25.4
-        else:
-            new_p_disp = new_p_mm
-            delta_p = new_p_mm - prev_p_mm
 
         new_t_k = get_window_mean_t2m_k(run_dt, model, n_start, n_end, gefs_product=gefs_prod)
         prev_t_k = get_window_mean_t2m_k(prev_dt, model, p_start, p_end, gefs_product=gefs_prod)
-        if t_unit == "F":
-            new_t_disp = (new_t_k - 273.15) * 1.8 + 32.0
-            delta_t = (new_t_k - prev_t_k) * 1.8
-        else:
-            new_t_disp = new_t_k - 273.15
-            delta_t = new_t_k - prev_t_k
 
         valid_start = run_dt + timedelta(hours=n_start)
         valid_end = run_dt + timedelta(hours=n_end)
@@ -840,36 +985,166 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
 
         grid_note = f" ({'0.25°' if gefs_prod == 'atmos.25' else '0.50°'})" if model == "gefs" else ""
         model_disp = f"{MODEL_META[model]['label']}{grid_note}"
-        sub_header = f"{model_disp} ({run_dt:%m/%d %Hz} vs {prev_dt:%m/%d %Hz})  |  Valid: {valid_str}"
+        sub_abs = f"{model_disp} ({run_dt:%m/%d %Hz} Run)  |  Valid: {valid_str}"
+        sub_anom = f"{model_disp} ({run_dt:%m/%d %Hz} vs ERA5 1990–2019 Normal)  |  Valid: {valid_str}"
+        sub_ror = f"{model_disp} ({run_dt:%m/%d %Hz} vs {prev_dt:%m/%d %Hz})  |  Valid: {valid_str}"
 
-        images = {}
-        table_html_by_region = {}
+        images: dict[str, bytes] = {}
+        map_rows_by_region: dict[str, list[tuple[str, str, str]]] = {}
+        table_html_by_region: dict[str, str] = {}
+
         for reg_key in active_regions:
-            images[f"{reg_key}_precip"] = render_delta_map(
-                delta_p,
+            reg_meta = REGIONS[reg_key]
+            new_p_sub_mm = subset_region(new_p_mm, reg_key)
+            prev_p_sub_mm = subset_region(prev_p_mm, reg_key)
+            new_t_sub_k = subset_region(new_t_k, reg_key)
+            prev_t_sub_k = subset_region(prev_t_k, reg_key)
+
+            if p_unit == "in":
+                new_p_sub = new_p_sub_mm / 25.4
+                delta_p_sub = (new_p_sub_mm - prev_p_sub_mm) / 25.4
+            else:
+                new_p_sub = new_p_sub_mm
+                delta_p_sub = new_p_sub_mm - prev_p_sub_mm
+
+            if t_unit == "F":
+                new_t_sub = (new_t_sub_k - 273.15) * 1.8 + 32.0
+                delta_t_sub = (new_t_sub_k - prev_t_sub_k) * 1.8
+                t_abs_min, t_abs_max = reg_meta["temp_abs_range_f"]
+            else:
+                new_t_sub = new_t_sub_k - 273.15
+                delta_t_sub = new_t_sub_k - prev_t_sub_k
+                t_abs_min, t_abs_max = reg_meta["temp_abs_range_c"]
+
+            anom_p_sub = None
+            anom_t_sub = None
+            if show_anom:
+                try:
+                    climo_p_mm, climo_t_k = compute_window_climatology_for_region(
+                        reg_key, run_dt, n_start, n_end, new_p_sub_mm
+                    )
+                    anom_p_sub = (
+                        (new_p_sub_mm - climo_p_mm) / 25.4
+                        if p_unit == "in"
+                        else (new_p_sub_mm - climo_p_mm)
+                    )
+                    anom_t_sub = (
+                        (new_t_sub_k - climo_t_k) * 1.8
+                        if t_unit == "F"
+                        else (new_t_sub_k - climo_t_k)
+                    )
+                except Exception as exc:
+                    print(f"  [Warning] Climatology fetch failed ({exc}); skipping anomaly panel.", flush=True)
+
+            reg_rows: list[tuple[str, str, str]] = []
+
+            # 1. Absolute Forecast Maps (latest run only)
+            if show_abs:
+                p_abs_cid, t_abs_cid = f"{reg_key}_abs_precip", f"{reg_key}_abs_temp"
+                images[p_abs_cid] = render_weather_map(
+                    new_p_sub.clip(min=0.0),
+                    reg_key,
+                    f"{label} Forecast Total Precipitation",
+                    sub_abs,
+                    CMAP_PRECIP_ABS,
+                    0.0,
+                    p_abs_vmax,
+                    p_abs_lbl,
+                    diverging=False,
+                    cbar_extend="max",
+                )
+                images[t_abs_cid] = render_weather_map(
+                    new_t_sub,
+                    reg_key,
+                    f"{label} Forecast Mean 2m Temperature",
+                    sub_abs,
+                    CMAP_TEMP_ABS,
+                    t_abs_min,
+                    t_abs_max,
+                    t_abs_lbl,
+                    diverging=False,
+                    cbar_extend="both",
+                )
+                reg_rows.append((f"1. {label} Absolute Forecast ({run_dt:%Hz} Run)", p_abs_cid, t_abs_cid))
+
+            # 2. Climatological Anomaly Maps (latest run vs ERA5 1990-2019 normal)
+            if anom_p_sub is not None and anom_t_sub is not None:
+                p_anom_cid, t_anom_cid = f"{reg_key}_anom_precip", f"{reg_key}_anom_temp"
+                images[p_anom_cid] = render_weather_map(
+                    anom_p_sub,
+                    reg_key,
+                    f"{label} Precipitation Anomaly (vs. 30-Yr Normal)",
+                    sub_anom,
+                    CMAP_PRECIP_DIV,
+                    -p_anom_vmax,
+                    p_anom_vmax,
+                    p_anom_lbl,
+                    diverging=True,
+                    cbar_extend="both",
+                )
+                images[t_anom_cid] = render_weather_map(
+                    anom_t_sub,
+                    reg_key,
+                    f"{label} Mean 2m Temperature Anomaly (vs. 30-Yr Normal)",
+                    sub_anom,
+                    CMAP_TEMP_DIV,
+                    -t_anom_vmax,
+                    t_anom_vmax,
+                    t_anom_lbl,
+                    diverging=True,
+                    cbar_extend="both",
+                )
+                row_num = len(reg_rows) + 1
+                reg_rows.append(
+                    (f"{row_num}. {label} Climatological Anomaly (vs. ERA5 1990–2019 Normal)", p_anom_cid, t_anom_cid)
+                )
+
+            # 3. Run-over-Run Change Maps (latest run vs prior 12h cycle)
+            p_ror_cid, t_ror_cid = f"{reg_key}_ror_precip", f"{reg_key}_ror_temp"
+            images[p_ror_cid] = render_weather_map(
+                delta_p_sub,
                 reg_key,
                 f"{label} Precipitation Change (Run-over-Run)",
-                sub_header,
-                CMAP_PRECIP,
-                p_vmax,
-                p_label,
+                sub_ror,
+                CMAP_PRECIP_DIV,
+                -p_ror_vmax,
+                p_ror_vmax,
+                p_ror_lbl,
+                diverging=True,
+                cbar_extend="both",
             )
-            images[f"{reg_key}_temp"] = render_delta_map(
-                delta_t,
+            images[t_ror_cid] = render_weather_map(
+                delta_t_sub,
                 reg_key,
                 f"{label} Mean 2m Temperature Change (Run-over-Run)",
-                sub_header,
-                CMAP_TEMP,
-                t_vmax,
-                t_label,
+                sub_ror,
+                CMAP_TEMP_DIV,
+                -t_ror_vmax,
+                t_ror_vmax,
+                t_ror_lbl,
+                diverging=True,
+                cbar_extend="both",
             )
+            row_num = len(reg_rows) + 1
+            reg_rows.append(
+                (f"{row_num}. {label} Run-over-Run Change ({run_dt:%Hz} vs. {prev_dt:%Hz})", p_ror_cid, t_ror_cid)
+            )
+            map_rows_by_region[reg_key] = reg_rows
+
             reg_stats = compute_region_table_stats(
-                reg_key, new_p_disp, delta_p, new_t_disp, delta_t, cfg
+                reg_key,
+                new_p_sub,
+                anom_p_sub,
+                delta_p_sub,
+                new_t_sub,
+                anom_t_sub,
+                delta_t_sub,
+                cfg,
             )
             table_html_by_region[reg_key] = build_region_table_html(reg_stats, p_unit, t_unit)
 
         short_tag = model.upper().replace("_", "-")
-        subject = f"[{short_tag} {run_dt:%Hz} Δ] {label} {scope_tag} Weather ({run_dt:%b %d})"
+        subject = f"[{short_tag} {run_dt:%Hz}] {label} {scope_tag} Forecast, Anom & Δ ({run_dt:%b %d})"
         send_batch_email(
             cfg,
             subject,
@@ -877,6 +1152,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
             label,
             valid_str,
             active_regions,
+            map_rows_by_region,
             images,
             table_html_by_region,
         )

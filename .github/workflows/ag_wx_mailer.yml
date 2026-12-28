@@ -2,16 +2,16 @@ name: Ag Weather Run-over-Run Mailer
 
 on:
   schedule:
-    # 1. GFS Deterministic (launches at T+3h35m UTC so f120 sends as soon as it lands ~T+3h50m)
+    # 1. GFS Deterministic (launches at T+3h35m UTC ahead of f120)
     - cron: "35 3 * * *"
     - cron: "35 15 * * *"
-    # 2. GEFS 31-Member Mean (launches at T+4h20m UTC ahead of f120 ~T+4h45m)
+    # 2. GEFS 31-Member Mean (launches at T+4h20m UTC ahead of f120)
     - cron: "20 4 * * *"
     - cron: "20 16 * * *"
-    # 3. ECMWF IFS 0.25° Deterministic (launches at T+5h30m UTC ahead of f120 ~T+5h55m)
+    # 3. ECMWF IFS 0.25° Deterministic (launches at T+5h30m UTC ahead of f120)
     - cron: "30 5 * * *"
     - cron: "30 17 * * *"
-    # 4. ECMWF ENS 51-Member Mean (launches at T+5h50m UTC ahead of f120 ~T+6h15m)
+    # 4. ECMWF ENS 51-Member Mean (launches at T+5h50m UTC ahead of f120)
     - cron: "50 5 * * *"
     - cron: "50 17 * * *"
 
@@ -39,6 +39,11 @@ on:
         description: "Optional YYYY-MM-DD (leave blank for current UTC date)"
         required: false
         default: ""
+      test_only:
+        description: "Send ONLY to my own email (AGWX_SMTP_USER) instead of full distribution list"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   send-weather-maps:
@@ -76,11 +81,13 @@ jobs:
             echo "date=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Cache Cartopy Natural Earth shapefiles
+      - name: Cache Cartopy shapefiles & regional ERA5 climatology
         uses: actions/cache@v5
         with:
-          path: ~/.local/share/cartopy
-          key: cartopy-natural-earth-10m-v1
+          path: |
+            ~/.local/share/cartopy
+            ~/.cache/agwx_climo
+          key: cartopy-era5-climo-v2
 
       - name: Set up Micromamba environment
         uses: mamba-org/setup-micromamba@v3
@@ -99,27 +106,34 @@ jobs:
           SMTP_PASS: ${{ secrets.AGWX_SMTP_PASS }}
           SMTP_SENDER: ${{ secrets.AGWX_SMTP_SENDER }}
           DIST_LIST: ${{ secrets.AGWX_DISTRIBUTION_LIST }}
+          TEST_ONLY: ${{ inputs.test_only }}
         run: |
           python - << 'PY'
           import os, yaml
 
-          raw_list = os.environ.get("DIST_LIST", "")
-          recipients = [
-              addr.strip()
-              for line in raw_list.splitlines()
-              for addr in line.split(",")
-              if addr.strip()
-          ]
+          smtp_user = os.environ["SMTP_USER"].strip()
+          test_only = os.environ.get("TEST_ONLY", "false").strip().lower() == "true"
+
+          if test_only:
+              recipients = [smtp_user]
+          else:
+              raw_list = os.environ.get("DIST_LIST", "")
+              recipients = [
+                  addr.strip()
+                  for line in raw_list.splitlines()
+                  for addr in line.split(",")
+                  if addr.strip()
+              ]
           if not recipients:
-              raise SystemExit("AGWX_DISTRIBUTION_LIST secret is empty")
+              raise SystemExit("Recipient list is empty")
 
           cfg = {
               "smtp": {
                   "host": (os.environ.get("SMTP_HOST") or "smtp.gmail.com").strip(),
                   "port": int((os.environ.get("SMTP_PORT") or "587").strip()),
-                  "username": os.environ["SMTP_USER"].strip(),
+                  "username": smtp_user,
                   "password": os.environ["SMTP_PASS"].strip(),
-                  "sender": (os.environ.get("SMTP_SENDER") or f"Ag Weather Desk <{os.environ['SMTP_USER'].strip()}>").strip(),
+                  "sender": (os.environ.get("SMTP_SENDER") or f"Ag Weather Desk <{smtp_user}>").strip(),
               },
               "distribution_list": recipients,
               "settings": {
@@ -131,11 +145,14 @@ jobs:
                   "ens_precip_vmax": 1.25,
                   "det_temp_vmax": 10.0,
                   "ens_temp_vmax": 6.0,
+                  "abs_precip_vmax": 6.0,
+                  "anom_precip_vmax": 3.0,
               },
           }
           with open("config.yaml", "w") as f:
               yaml.safe_dump(cfg, f)
-          print(f"Generated config.yaml for {len(recipients)} recipient(s).")
+          mode_str = "TEST-ONLY (owner)" if test_only else "FULL DISTRIBUTION"
+          print(f"Generated config.yaml [{mode_str}] for {len(recipients)} recipient(s).")
           PY
 
       - name: Run weather batch watcher and emailer

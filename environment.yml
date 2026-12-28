@@ -12,3 +12,5 @@ dependencies:
   - pyyaml
   - pandas
   - herbie-data
+  - zarr
+  - gcsfs
