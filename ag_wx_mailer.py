@@ -1400,6 +1400,37 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
 
             reg_rows: list[tuple[str, str, str]] = []
 
+            # 1. Run-over-Run Change (12h Delta) first
+            p_ror_cid, t_ror_cid = f"{reg_key}_ror_precip", f"{reg_key}_ror_temp"
+            images[p_ror_cid] = render_weather_map(
+                delta_p_sub,
+                reg_key,
+                f"{label} Precipitation Change (Run-over-Run)",
+                sub_ror,
+                CMAP_PRECIP_DIV,
+                -p_ror_vmax,
+                p_ror_vmax,
+                p_ror_lbl,
+                diverging=True,
+                cbar_extend="both",
+            )
+            images[t_ror_cid] = render_weather_map(
+                delta_t_sub,
+                reg_key,
+                f"{label} Mean 2m Temperature Change (Run-over-Run)",
+                sub_ror,
+                CMAP_TEMP_DIV,
+                -t_ror_vmax,
+                t_ror_vmax,
+                t_ror_lbl,
+                diverging=True,
+                cbar_extend="both",
+            )
+            reg_rows.append(
+                (f"1. {label} Run-over-Run Change ({run_dt:%Hz} vs. {prev_dt:%Hz})", p_ror_cid, t_ror_cid)
+            )
+
+            # 2. Absolute Forecast second
             if show_abs:
                 p_abs_cid, t_abs_cid = f"{reg_key}_abs_precip", f"{reg_key}_abs_temp"
                 images[p_abs_cid] = render_weather_map(
@@ -1426,8 +1457,10 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
                     diverging=False,
                     cbar_extend="both",
                 )
-                reg_rows.append((f"1. {label} Absolute Forecast ({run_dt:%Hz} Run)", p_abs_cid, t_abs_cid))
+                row_num = len(reg_rows) + 1
+                reg_rows.append((f"{row_num}. {label} Absolute Forecast ({run_dt:%Hz} Run)", p_abs_cid, t_abs_cid))
 
+            # 3. Climatological Anomaly third
             if anom_p_sub is not None and anom_t_sub is not None:
                 p_anom_cid, t_anom_cid = f"{reg_key}_anom_precip", f"{reg_key}_anom_temp"
                 images[p_anom_cid] = render_weather_map(
@@ -1459,35 +1492,6 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
                     (f"{row_num}. {label} Climatological Anomaly (vs. ERA5 1990–2019 Normal)", p_anom_cid, t_anom_cid)
                 )
 
-            p_ror_cid, t_ror_cid = f"{reg_key}_ror_precip", f"{reg_key}_ror_temp"
-            images[p_ror_cid] = render_weather_map(
-                delta_p_sub,
-                reg_key,
-                f"{label} Precipitation Change (Run-over-Run)",
-                sub_ror,
-                CMAP_PRECIP_DIV,
-                -p_ror_vmax,
-                p_ror_vmax,
-                p_ror_lbl,
-                diverging=True,
-                cbar_extend="both",
-            )
-            images[t_ror_cid] = render_weather_map(
-                delta_t_sub,
-                reg_key,
-                f"{label} Mean 2m Temperature Change (Run-over-Run)",
-                sub_ror,
-                CMAP_TEMP_DIV,
-                -t_ror_vmax,
-                t_ror_vmax,
-                t_ror_lbl,
-                diverging=True,
-                cbar_extend="both",
-            )
-            row_num = len(reg_rows) + 1
-            reg_rows.append(
-                (f"{row_num}. {label} Run-over-Run Change ({run_dt:%Hz} vs. {prev_dt:%Hz})", p_ror_cid, t_ror_cid)
-            )
             map_rows_by_region[reg_key] = reg_rows
 
             reg_stats = compute_region_table_stats(
@@ -1503,7 +1507,7 @@ def run_cycle(model: str, run_dt: datetime, cfg: dict) -> None:
             table_html_by_region[reg_key] = build_region_table_html(reg_stats, p_unit, t_unit)
 
         short_tag = MODEL_META[model]["short"]
-        subject = f"[{short_tag} {run_dt:%Hz}] {label} {scope_tag} Forecast, Anom & Δ ({run_dt:%b %d})"
+        subject = f"[{short_tag} {run_dt:%Hz}] {label} {scope_tag} Δ, Forecast & Anom ({run_dt:%b %d})"
         send_batch_email(
             cfg,
             subject,
